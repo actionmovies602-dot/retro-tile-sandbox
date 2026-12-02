@@ -27,9 +27,13 @@ import pandas as pd
 import numpy as np
 
 def build_tf_features(raw_mf: pd.DataFrame, tf_rule: str) -> pd.DataFrame:
+    tf_hours = int(tf_rule.replace("h", ""))
+    last_h1_close = raw_mf.index[-1] + pd.Timedelta(hours=1)
     df = raw_mf.resample(tf_rule).agg({
         "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
     }).dropna()
+    # Keep only completed HTF bars so we never trigger on a half-formed 3H/6H/8H bar
+    df = df[(df.index + pd.Timedelta(hours=tf_hours)) <= last_h1_close]
 
     hl = df["High"] - df["Low"]
     hc = (df["High"] - df["Close"].shift(1)).abs()
@@ -84,7 +88,7 @@ class OandaClient:
         r.raise_for_status()
         return r.json().get("trades", [])
 
-    def get_candles(self, instrument: str, granularity="H1", count=1500) -> pd.DataFrame:
+    def get_candles(self, instrument: str, granularity="H1", count=4000) -> pd.DataFrame:
         r = self.s.get(
             f"{BASE_URL}/instruments/{instrument}/candles",
             params={"granularity": granularity, "count": count, "price": "M"},
@@ -101,6 +105,20 @@ class OandaClient:
         df["Datetime"] = pd.to_datetime(df["Datetime"], utc=True)
         df = df.set_index("Datetime").sort_index()
         return df[df.index.day_of_week < 5]
+
+    def get_prices(self, instruments: str = "XAU_USD,NAS100_USD") -> dict:
+        r = self.s.get(
+            f"{BASE_URL}/accounts/{self.account_id}/pricing",
+            params={"instruments": instruments},
+            timeout=10,
+        )
+        r.raise_for_status()
+        out = {}
+        for p in r.json().get("prices", []):
+            bid = float(p["bids"][0]["price"])
+            ask = float(p["asks"][0]["price"])
+            out[p["instrument"]] = {"bid": bid, "ask": ask, "mid": 0.5 * (bid + ask)}
+        return out
 
     def place_order(self, instrument: str, units: int, sl_price: float, tp_price: float, tag: str):
         prec = 2 if instrument == "XAU_USD" else 1
@@ -199,12 +217,17 @@ def save_state(st):
 def run_cycle(client: OandaClient, scale: float, dry_run: bool):
     bal = client.get_balance()
     open_trades = client.get_open_trades()
-    raw_xau = client.get_candles("XAU_USD", "H1", 1500)
-    raw_nas = client.get_candles("NAS100_USD", "H1", 1500)
+    prices = client.get_prices("XAU_USD,NAS100_USD")
+    raw_xau = client.get_candles("XAU_USD", "H1", 4000)
+    raw_nas = client.get_candles("NAS100_USD", "H1", 4000)
     state = load_state()
 
+    open_ids = {tr["id"] for tr in open_trades}
+    state["trades"] = {tid: meta for tid, meta in state.get("trades", {}).items() if tid in open_ids}
+
     print(f"[{pd.Timestamp.now(tz='UTC').strftime('%Y-%m-%d %H:%M UTC')}] Balance: ${bal:,.2f} | Open Trades: {len(open_trades)}")
-    print(f"  Latest Closed H1 -> XAU_USD: ${raw_xau['Close'].iloc[-1]:.2f} ({raw_xau.index[-1]}) | NAS100_USD: {raw_nas['Close'].iloc[-1]:.1f} ({raw_nas.index[-1]})")
+    print(f"  Live Mid -> XAU_USD: ${prices['XAU_USD']['mid']:.2f} | NAS100_USD: {prices['NAS100_USD']['mid']:.1f}")
+    print(f"  Latest Closed H1 -> XAU_USD: {raw_xau.index[-1]} | NAS100_USD: {raw_nas.index[-1]}")
 
     # 1. Manage BE @ +1R & MaxHold on existing open trades
     open_by_tag = {}
@@ -215,10 +238,10 @@ def run_cycle(client: OandaClient, scale: float, dry_run: bool):
         if not meta:
             continue
         inst = tr["instrument"]
-        px = raw_xau["Close"].iloc[-1] if inst == "XAU_USD" else raw_nas["Close"].iloc[-1]
         entry = float(tr["price"])
         sl_d = meta["sl_dist"]
         side = 1 if float(tr["currentUnits"]) > 0 else -1
+        px = prices[inst]["bid"] if side == 1 else prices[inst]["ask"]
         r_now = ((px - entry) / sl_d) if side == 1 else ((entry - px) / sl_d)
         age_hrs = (pd.Timestamp.now(tz="UTC") - pd.Timestamp(tr["openTime"])).total_seconds() / 3600.0
 
@@ -240,7 +263,7 @@ def run_cycle(client: OandaClient, scale: float, dry_run: bool):
     for tag, inst, side, sl_d, base_rp, max_bars, bar_ts in sigs:
         if tag in open_by_tag or state["last_bar"].get(tag) == bar_ts:
             continue
-        px = raw_xau["Close"].iloc[-1] if inst == "XAU_USD" else raw_nas["Close"].iloc[-1]
+        px = prices[inst]["ask"] if side == 1 else prices[inst]["bid"]
         risk_usd = bal * base_rp * scale
         units = max(1, int(round(risk_usd / sl_d))) * side
         sl_px = px - sl_d if side == 1 else px + sl_d
