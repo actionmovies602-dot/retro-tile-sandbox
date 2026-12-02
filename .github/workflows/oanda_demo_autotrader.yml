@@ -1,0 +1,39 @@
+name: OANDA Demo 24/5 Auto-Trader
+
+on:
+  schedule:
+    # Runs every 30 minutes Monday-Friday (~360 mins/mo, well within 2,000 free GitHub Actions mins/mo)
+    - cron: '*/30 * * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r prop_firm_lab/requirements_autotrader.txt
+
+      - name: Restore bot state
+        uses: actions/cache@v4
+        with:
+          path: prop_firm_lab/results/oanda_demo_state.json
+          key: oanda-state-${{ github.run_id }}
+          restore-keys: |
+            oanda-state-
+
+      - name: Run OANDA Demo Auto-Trader (once)
+        env:
+          OANDA_API_KEY: ${{ secrets.OANDA_API_KEY }}
+        run: |
+          PYTHONPATH="prop_firm_lab" python prop_firm_lab/oanda_demo_autotrader.py --once --scale 2.5
