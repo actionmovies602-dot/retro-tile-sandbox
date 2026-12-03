@@ -312,7 +312,10 @@ def eval_rl15m_signals(raw_xau_m15, raw_nas_m15, raw_xau_h1, raw_nas_h1):
         with open(pkl_path, "rb") as f:
             b = pickle.load(f)
         feat_df = build_rl15m_features(m15_df, h1_df)
-        if len(feat_df) == 0 or int(feat_df["active_sess"].iloc[-1]) != 1:
+        if len(feat_df) == 0:
+            continue
+        allowed_hrs = b.get("allowed_hours")
+        if allowed_hrs is not None and int(feat_df.index[-1].hour) not in allowed_hrs:
             continue
 
         X_last = feat_df[b["feat_cols"]].iloc[[-1]].to_numpy(dtype=np.float32)
