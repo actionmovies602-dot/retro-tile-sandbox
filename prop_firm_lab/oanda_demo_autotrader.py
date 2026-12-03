@@ -11,7 +11,7 @@ Runs BOTH portfolios simultaneously with separate tags & risk sizing:
 
   [B] 15m Walk-Forward RL Portfolio (Fixed Prop-Safe Risk, 07:00-19:30 UTC):
       6. RL15M_XAU       (Fixed 0.50% | SL 1.5*ATR | BE @ 1R -> TP 2.5R | MaxHold 32 M15 bars)
-      7. RL15M_NAS       (Fixed 0.35% | SL 1.5*ATR | BE @ 1R -> TP 2.5R | MaxHold 32 M15 bars)
+      7. RL15M_NAS       (Fixed 0.45% | SL 1.5*ATR | BE @ 1R -> TP 2.5R | MaxHold 32 M15 bars)
 """
 
 import argparse
@@ -297,7 +297,7 @@ def eval_rl15m_signals(raw_xau_m15, raw_nas_m15, raw_xau_h1, raw_nas_h1):
     sigs = []
     configs = [
         ("RL15M_XAU", "XAU_USD", "rl15m_xau.pkl", 0.0050, raw_xau_m15, raw_xau_h1),
-        ("RL15M_NAS", "NAS100_USD", "rl15m_nas.pkl", 0.0035, raw_nas_m15, raw_nas_h1),
+        ("RL15M_NAS", "NAS100_USD", "rl15m_nas.pkl", 0.0045, raw_nas_m15, raw_nas_h1),
     ]
     for tag, inst, pkl_name, risk_pct, m15_df, h1_df in configs:
         pkl_path = os.path.join(MODELS_DIR, pkl_name)
@@ -311,8 +311,12 @@ def eval_rl15m_signals(raw_xau_m15, raw_nas_m15, raw_xau_h1, raw_nas_h1):
 
         X_last = feat_df[b["feat_cols"]].iloc[[-1]].to_numpy(dtype=np.float32)
         X_sc = np.clip(b["scaler"].transform(X_last), -5, 5)
-        ql = 0.5 * float(b["ridge_long"].predict(X_sc)[0]) + 0.5 * float(b["hgbr_long"].predict(X_last)[0])
-        qs = 0.5 * float(b["ridge_short"].predict(X_sc)[0]) + 0.5 * float(b["hgbr_short"].predict(X_last)[0])
+        if "mlp_long" in b:
+            ql = (float(b["ridge_long"].predict(X_sc)[0]) + float(b["hgbr_long"].predict(X_last)[0]) + float(b["mlp_long"].predict(X_sc)[0])) / 3.0
+            qs = (float(b["ridge_short"].predict(X_sc)[0]) + float(b["hgbr_short"].predict(X_last)[0]) + float(b["mlp_short"].predict(X_sc)[0])) / 3.0
+        else:
+            ql = 0.5 * float(b["ridge_long"].predict(X_sc)[0]) + 0.5 * float(b["hgbr_long"].predict(X_last)[0])
+            qs = 0.5 * float(b["ridge_short"].predict(X_sc)[0]) + 0.5 * float(b["hgbr_short"].predict(X_last)[0])
         sl_d = b["sl_mult"] * float(feat_df["atr14"].iloc[-1])
         tau = b["tau"]
 
