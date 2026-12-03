@@ -174,27 +174,37 @@ class OandaClient:
     def __init__(self, token: str):
         self.s = requests.Session()
         self.s.headers.update({"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
-        r = self.s.get(f"{BASE_URL}/accounts", timeout=10)
-        r.raise_for_status()
+        r = self._req("GET", f"{BASE_URL}/accounts", timeout=10)
         self.account_id = r.json()["accounts"][0]["id"]
 
+    def _req(self, method: str, url: str, timeout: int = 15, **kwargs):
+        last_err = None
+        for attempt in range(3):
+            try:
+                r = self.s.request(method, url, timeout=timeout, **kwargs)
+                r.raise_for_status()
+                return r
+            except Exception as e:
+                last_err = e
+                if attempt < 2:
+                    time.sleep(2)
+        raise last_err
+
     def get_balance(self) -> float:
-        r = self.s.get(f"{BASE_URL}/accounts/{self.account_id}/summary", timeout=10)
-        r.raise_for_status()
+        r = self._req("GET", f"{BASE_URL}/accounts/{self.account_id}/summary", timeout=10)
         return float(r.json()["account"]["balance"])
 
     def get_open_trades(self):
-        r = self.s.get(f"{BASE_URL}/accounts/{self.account_id}/openTrades", timeout=10)
-        r.raise_for_status()
+        r = self._req("GET", f"{BASE_URL}/accounts/{self.account_id}/openTrades", timeout=10)
         return r.json().get("trades", [])
 
     def get_candles(self, instrument: str, granularity="H1", count=4000) -> pd.DataFrame:
-        r = self.s.get(
+        r = self._req(
+            "GET",
             f"{BASE_URL}/instruments/{instrument}/candles",
             params={"granularity": granularity, "count": count, "price": "M"},
             timeout=20,
         )
-        r.raise_for_status()
         rows = []
         for c in r.json().get("candles", []):
             if not c.get("complete", True):
@@ -207,8 +217,7 @@ class OandaClient:
         return df[df.index.day_of_week < 5]
 
     def get_prices(self, instruments: str = "XAU_USD,NAS100_USD") -> dict:
-        r = self.s.get(f"{BASE_URL}/accounts/{self.account_id}/pricing", params={"instruments": instruments}, timeout=10)
-        r.raise_for_status()
+        r = self._req("GET", f"{BASE_URL}/accounts/{self.account_id}/pricing", params={"instruments": instruments}, timeout=10)
         out = {}
         for p in r.json().get("prices", []):
             bid = float(p["bids"][0]["price"])
@@ -230,19 +239,16 @@ class OandaClient:
                 "tradeClientExtensions": {"tag": tag},
             }
         }
-        r = self.s.post(f"{BASE_URL}/accounts/{self.account_id}/orders", json=payload, timeout=10)
-        r.raise_for_status()
+        r = self._req("POST", f"{BASE_URL}/accounts/{self.account_id}/orders", json=payload, timeout=10)
         return r.json()
 
     def move_sl(self, trade_id: str, instrument: str, new_sl: float):
         prec = 2 if instrument == "XAU_USD" else 1
         payload = {"stopLoss": {"price": f"{new_sl:.{prec}f}", "timeInForce": "GTC"}}
-        r = self.s.put(f"{BASE_URL}/accounts/{self.account_id}/trades/{trade_id}/orders", json=payload, timeout=10)
-        r.raise_for_status()
+        self._req("PUT", f"{BASE_URL}/accounts/{self.account_id}/trades/{trade_id}/orders", json=payload, timeout=10)
 
     def close_trade(self, trade_id: str):
-        r = self.s.put(f"{BASE_URL}/accounts/{self.account_id}/trades/{trade_id}/close", timeout=10)
-        r.raise_for_status()
+        self._req("PUT", f"{BASE_URL}/accounts/{self.account_id}/trades/{trade_id}/close", timeout=10)
 
 
 def eval_big_tf_signals(raw_xau: pd.DataFrame, raw_nas: pd.DataFrame):
@@ -339,8 +345,10 @@ def load_state():
 
 def save_state(st):
     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    with open(STATE_FILE, "w") as f:
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(st, f, indent=2)
+    os.replace(tmp, STATE_FILE)
 
 
 def run_cycle(client: OandaClient, scale: float, dry_run: bool):
