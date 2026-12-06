@@ -463,6 +463,11 @@ def run_cycle(client: OandaClient, scale: float, dry_run: bool):
     for tag, inst, side, sl_d, base_rp, max_hours, bar_ts, use_scale in sigs:
         if tag in open_by_tag or state["last_bar"].get(tag) == bar_ts:
             continue
+        opp_open = any((tr["instrument"] == inst) and ((1 if float(tr["currentUnits"]) > 0 else -1) != side) for tr in open_trades)
+        if opp_open:
+            print(f"  SKIP [{tag}] opposite direction already open on {inst} (hedgingEnabled=False)")
+            state["last_bar"][tag] = bar_ts
+            continue
         px = prices[inst]["ask"] if side == 1 else prices[inst]["bid"]
         eff_scale = scale if use_scale else 1.0
         risk_usd = bal * base_rp * eff_scale
@@ -476,6 +481,7 @@ def run_cycle(client: OandaClient, scale: float, dry_run: bool):
             tid = res.get("orderFillTransaction", {}).get("tradeOpened", {}).get("tradeID")
             if tid:
                 state["trades"][tid] = {"sl_dist": sl_d, "max_hours": max_hours, "be_moved": False}
+                open_trades.append({"id": tid, "instrument": inst, "currentUnits": str(units)})
             state["last_bar"][tag] = bar_ts
 
     if not dry_run:
