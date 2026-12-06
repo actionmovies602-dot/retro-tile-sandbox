@@ -33,6 +33,13 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(SCRIPT_DIR, "results", "oanda_demo_state.json")
 MODELS_DIR = os.path.join(SCRIPT_DIR, "models")
 
+ACCOUNTS = {
+    "BIG_TF": "101-004-39173136-001",
+    "RL15M":  "101-004-39173136-008",
+    "RL5M":   "101-004-39173136-009",
+    "ORB5M":  "101-004-39173136-010",
+}
+
 
 def build_tf_features(raw_mf: pd.DataFrame, tf_rule: str) -> pd.DataFrame:
     tf_hours = int(tf_rule.replace("h", ""))
@@ -195,12 +202,12 @@ class OandaClient:
                     time.sleep(2)
         raise last_err
 
-    def get_balance(self) -> float:
-        r = self._req("GET", f"{BASE_URL}/accounts/{self.account_id}/summary", timeout=10)
+    def get_balance(self, account_id: str) -> float:
+        r = self._req("GET", f"{BASE_URL}/accounts/{account_id}/summary", timeout=10)
         return float(r.json()["account"]["balance"])
 
-    def get_open_trades(self):
-        r = self._req("GET", f"{BASE_URL}/accounts/{self.account_id}/openTrades", timeout=10)
+    def get_open_trades(self, account_id: str):
+        r = self._req("GET", f"{BASE_URL}/accounts/{account_id}/openTrades", timeout=10)
         return r.json().get("trades", [])
 
     def get_candles(self, instrument: str, granularity="H1", count=4000) -> pd.DataFrame:
@@ -221,8 +228,8 @@ class OandaClient:
         df = df.set_index("Datetime").sort_index()
         return df[df.index.day_of_week < 5]
 
-    def get_prices(self, instruments: str = "XAU_USD,NAS100_USD") -> dict:
-        r = self._req("GET", f"{BASE_URL}/accounts/{self.account_id}/pricing", params={"instruments": instruments}, timeout=10)
+    def get_prices(self, account_id: str, instruments: str = "XAU_USD,NAS100_USD") -> dict:
+        r = self._req("GET", f"{BASE_URL}/accounts/{account_id}/pricing", params={"instruments": instruments}, timeout=10)
         out = {}
         for p in r.json().get("prices", []):
             bid = float(p["bids"][0]["price"])
@@ -230,7 +237,7 @@ class OandaClient:
             out[p["instrument"]] = {"bid": bid, "ask": ask, "mid": 0.5 * (bid + ask)}
         return out
 
-    def place_order(self, instrument: str, units: int, sl_price: float, tp_price: float, tag: str):
+    def place_order(self, account_id: str, instrument: str, units: int, sl_price: float, tp_price: float, tag: str):
         prec = 2 if instrument == "XAU_USD" else 1
         payload = {
             "order": {
@@ -244,16 +251,16 @@ class OandaClient:
                 "tradeClientExtensions": {"tag": tag},
             }
         }
-        r = self._req("POST", f"{BASE_URL}/accounts/{self.account_id}/orders", json=payload, timeout=10)
+        r = self._req("POST", f"{BASE_URL}/accounts/{account_id}/orders", json=payload, timeout=10)
         return r.json()
 
-    def move_sl(self, trade_id: str, instrument: str, new_sl: float):
+    def move_sl(self, account_id: str, trade_id: str, instrument: str, new_sl: float):
         prec = 2 if instrument == "XAU_USD" else 1
         payload = {"stopLoss": {"price": f"{new_sl:.{prec}f}", "timeInForce": "GTC"}}
-        self._req("PUT", f"{BASE_URL}/accounts/{self.account_id}/trades/{trade_id}/orders", json=payload, timeout=10)
+        self._req("PUT", f"{BASE_URL}/accounts/{account_id}/trades/{trade_id}/orders", json=payload, timeout=10)
 
-    def close_trade(self, trade_id: str):
-        self._req("PUT", f"{BASE_URL}/accounts/{self.account_id}/trades/{trade_id}/close", timeout=10)
+    def close_trade(self, account_id: str, trade_id: str):
+        self._req("PUT", f"{BASE_URL}/accounts/{account_id}/trades/{trade_id}/close", timeout=10)
 
 
 def eval_big_tf_signals(raw_xau: pd.DataFrame, raw_nas: pd.DataFrame):
@@ -410,9 +417,9 @@ def save_state(st):
 
 
 def run_cycle(client: OandaClient, scale: float, dry_run: bool):
-    bal = client.get_balance()
-    open_trades = client.get_open_trades()
-    prices = client.get_prices("XAU_USD,NAS100_USD")
+    bals = {k: client.get_balance(aid) for k, aid in ACCOUNTS.items()}
+    trades_by_acc = {k: client.get_open_trades(aid) for k, aid in ACCOUNTS.items()}
+    prices = client.get_prices(ACCOUNTS["BIG_TF"], "XAU_USD,NAS100_USD")
     raw_xau_h1 = client.get_candles("XAU_USD", "H1", 4000)
     raw_nas_h1 = client.get_candles("NAS100_USD", "H1", 4000)
     raw_xau_m15 = client.get_candles("XAU_USD", "M15", 1500)
@@ -421,37 +428,40 @@ def run_cycle(client: OandaClient, scale: float, dry_run: bool):
     raw_nas_m5 = client.get_candles("NAS100_USD", "M5", 1500)
     state = load_state()
 
-    open_ids = {tr["id"] for tr in open_trades}
+    all_open = [tr for lst in trades_by_acc.values() for tr in lst]
+    open_ids = {tr["id"] for tr in all_open}
     state["trades"] = {tid: meta for tid, meta in state.get("trades", {}).items() if tid in open_ids}
 
-    print(f"[{pd.Timestamp.now(tz='UTC').strftime('%Y-%m-%d %H:%M UTC')}] Balance: ${bal:,.2f} | Open Trades: {len(open_trades)}")
+    bal_str = " | ".join([f"{k}: ${bals[k]:,.2f} ({len(trades_by_acc[k])} open)" for k in ACCOUNTS])
+    print(f"[{pd.Timestamp.now(tz='UTC').strftime('%Y-%m-%d %H:%M UTC')}] {bal_str}")
     print(f"  Live Mid -> XAU_USD: ${prices['XAU_USD']['mid']:.2f} | NAS100_USD: {prices['NAS100_USD']['mid']:.1f}")
 
     open_by_tag = {}
-    for tr in open_trades:
-        tag = tr.get("clientExtensions", {}).get("tag", "")
-        open_by_tag[tag] = tr
-        meta = state["trades"].get(tr["id"])
-        if not meta:
-            continue
-        inst = tr["instrument"]
-        entry = float(tr["price"])
-        sl_d = meta["sl_dist"]
-        side = 1 if float(tr["currentUnits"]) > 0 else -1
-        px = prices[inst]["bid"] if side == 1 else prices[inst]["ask"]
-        r_now = ((px - entry) / sl_d) if side == 1 else ((entry - px) / sl_d)
-        age_hrs = (pd.Timestamp.now(tz="UTC") - pd.Timestamp(tr["openTime"])).total_seconds() / 3600.0
+    for acc_key, aid in ACCOUNTS.items():
+        for tr in trades_by_acc[acc_key]:
+            tag = tr.get("clientExtensions", {}).get("tag", "")
+            open_by_tag[tag] = tr
+            meta = state["trades"].get(tr["id"])
+            if not meta:
+                continue
+            inst = tr["instrument"]
+            entry = float(tr["price"])
+            sl_d = meta["sl_dist"]
+            side = 1 if float(tr["currentUnits"]) > 0 else -1
+            px = prices[inst]["bid"] if side == 1 else prices[inst]["ask"]
+            r_now = ((px - entry) / sl_d) if side == 1 else ((entry - px) / sl_d)
+            age_hrs = (pd.Timestamp.now(tz="UTC") - pd.Timestamp(tr["openTime"])).total_seconds() / 3600.0
 
-        if not meta.get("be_moved") and r_now >= 1.0:
-            new_sl = entry + 0.05 * sl_d if side == 1 else entry - 0.05 * sl_d
-            print(f"  -> Moving {tag} ({tr['id']}) SL to Breakeven (+0.05R = {new_sl:.2f})")
-            if not dry_run:
-                client.move_sl(tr["id"], inst, new_sl)
-                meta["be_moved"] = True
-        elif age_hrs >= meta["max_hours"]:
-            print(f"  -> MaxHold reached for {tag} ({tr['id']}), closing trade.")
-            if not dry_run:
-                client.close_trade(tr["id"])
+            if not meta.get("be_moved") and r_now >= 1.0:
+                new_sl = entry + 0.05 * sl_d if side == 1 else entry - 0.05 * sl_d
+                print(f"  -> [{acc_key}] Moving {tag} ({tr['id']}) SL to Breakeven (+0.05R = {new_sl:.2f})")
+                if not dry_run:
+                    client.move_sl(aid, tr["id"], inst, new_sl)
+                    meta["be_moved"] = True
+            elif age_hrs >= meta["max_hours"]:
+                print(f"  -> [{acc_key}] MaxHold reached for {tag} ({tr['id']}), closing trade.")
+                if not dry_run:
+                    client.close_trade(aid, tr["id"])
 
     sigs = (
         eval_big_tf_signals(raw_xau_h1, raw_nas_h1)
@@ -463,25 +473,28 @@ def run_cycle(client: OandaClient, scale: float, dry_run: bool):
     for tag, inst, side, sl_d, base_rp, max_hours, bar_ts, use_scale in sigs:
         if tag in open_by_tag or state["last_bar"].get(tag) == bar_ts:
             continue
-        opp_open = any((tr["instrument"] == inst) and ((1 if float(tr["currentUnits"]) > 0 else -1) != side) for tr in open_trades)
+        acc_key = "RL15M" if tag.startswith("RL15M_") else ("ORB5M" if tag == "ORB5M_NAS" else ("RL5M" if tag.startswith(("RL5M_", "ORB5M_")) else "BIG_TF"))
+        aid = ACCOUNTS[acc_key]
+        acc_trades = trades_by_acc[acc_key]
+        opp_open = any((tr["instrument"] == inst) and ((1 if float(tr["currentUnits"]) > 0 else -1) != side) for tr in acc_trades)
         if opp_open:
-            print(f"  SKIP [{tag}] opposite direction already open on {inst} (hedgingEnabled=False)")
+            print(f"  SKIP [{tag}] opposite direction already open on {acc_key}/{inst}")
             state["last_bar"][tag] = bar_ts
             continue
         px = prices[inst]["ask"] if side == 1 else prices[inst]["bid"]
         eff_scale = scale if use_scale else 1.0
-        risk_usd = bal * base_rp * eff_scale
+        risk_usd = bals[acc_key] * base_rp * eff_scale
         units = max(1, int(round(risk_usd / sl_d))) * side
         sl_px = px - sl_d if side == 1 else px + sl_d
         tp_px = px + 2.5 * sl_d if side == 1 else px - 2.5 * sl_d
 
-        print(f"  SIGNAL [{tag}] {inst} {'BUY' if side==1 else 'SELL'} {abs(units)} units @ ~{px:.2f} | SL={sl_px:.2f} | TP={tp_px:.2f} | Risk=${risk_usd:.2f}")
+        print(f"  SIGNAL [{acc_key}:{tag}] {inst} {'BUY' if side==1 else 'SELL'} {abs(units)} units @ ~{px:.2f} | SL={sl_px:.2f} | TP={tp_px:.2f} | Risk=${risk_usd:.2f}")
         if not dry_run:
-            res = client.place_order(inst, units, sl_px, tp_px, tag)
+            res = client.place_order(aid, inst, units, sl_px, tp_px, tag)
             tid = res.get("orderFillTransaction", {}).get("tradeOpened", {}).get("tradeID")
             if tid:
                 state["trades"][tid] = {"sl_dist": sl_d, "max_hours": max_hours, "be_moved": False}
-                open_trades.append({"id": tid, "instrument": inst, "currentUnits": str(units)})
+                acc_trades.append({"id": tid, "instrument": inst, "currentUnits": str(units)})
             state["last_bar"][tag] = bar_ts
 
     if not dry_run:
