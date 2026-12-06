@@ -9,9 +9,14 @@ Runs BOTH portfolios simultaneously with separate tags & risk sizing:
       4. NAS_3H_Regime   (Base 0.5% | SL 2.0*ATR | BE @ 1R -> TP 2.5R | MaxHold 24 bars)
       5. NAS_8H_Donchian (Base 0.5% | SL 2.5*ATR | BE @ 1R -> TP 2.5R | MaxHold 18 bars)
 
-  [B] 15m Walk-Forward RL Portfolio (Fixed Prop-Safe Risk, 07:00-19:30 UTC):
-      6. RL15M_XAU       (Fixed 0.50% | SL 1.5*ATR | BE @ 1R -> TP 2.5R | MaxHold 32 M15 bars)
-      7. RL15M_NAS       (Fixed 0.45% | SL 1.5*ATR | BE @ 1R -> TP 2.5R | MaxHold 32 M15 bars)
+  [B] 15m Walk-Forward RL Portfolio (Fixed Prop-Safe Risk):
+      6. RL15M_XAU       (Fixed 0.50% | SL 1.5*ATR | BE @ 1R -> TP 2.5R | MaxHold 8h | 24/5)
+      7. RL15M_NAS       (Fixed 0.45% | SL 1.5*ATR | BE @ 1R -> TP 2.5R | MaxHold 8h | 14-19 UTC)
+
+  [C] 5m Walk-Forward RL & NY ORB Portfolio (Fixed Prop-Safe Risk):
+      8. RL5M_NAS        (Fixed 0.30% | SL 3.0*ATR | BE @ 1R -> TP 2.5R | MaxHold 8h | 24/5)
+      9. ORB5M_NAS       (Fixed 0.35% | SL 3.0*ATR | BE @ 1R -> TP 2.5R | MaxHold 8h | 14:00-16:30 UTC)
+     10. ORB5M_XAU       (Fixed 0.35% | SL 3.0*ATR | BE @ 1R -> TP 2.5R | MaxHold 8h | 14:00-16:30 UTC)
 """
 
 import argparse
@@ -339,6 +344,56 @@ def eval_rl15m_signals(raw_xau_m15, raw_nas_m15, raw_xau_h1, raw_nas_h1):
     return sigs
 
 
+def eval_5m_signals(raw_xau_m5, raw_nas_m5, raw_xau_h1, raw_nas_h1):
+    sigs = []
+    for inst, pkl_name, m5_df, h1_df, do_rl3, rl3_tag, rl3_tau, rl3_rp, orb_tag, orb_tau, orb_rp in [
+        ("NAS100_USD", "rl5m_nas.pkl", raw_nas_m5, raw_nas_h1, True, "RL5M_NAS", 0.18, 0.0030, "ORB5M_NAS", 0.05, 0.0035),
+        ("XAU_USD", "rl5m_xau.pkl", raw_xau_m5, raw_xau_h1, False, "", 0.18, 0.0, "ORB5M_XAU", 0.10, 0.0035),
+    ]:
+        pkl_path = os.path.join(MODELS_DIR, pkl_name)
+        if not os.path.exists(pkl_path):
+            continue
+        with open(pkl_path, "rb") as f:
+            b = pickle.load(f)
+        feat_df = build_rl15m_features(m5_df, h1_df)
+        if len(feat_df) == 0:
+            continue
+
+        X_last = feat_df[b["feat_cols"]].iloc[[-1]].to_numpy(dtype=np.float32)
+        X_sc = np.clip(b["scaler"].transform(X_last), -5, 5)
+        ql = (float(b["ridge_long"].predict(X_sc)[0]) + float(b["hgbr_long"].predict(X_last)[0]) + float(b["mlp_long"].predict(X_sc)[0])) / 3.0
+        qs = (float(b["ridge_short"].predict(X_sc)[0]) + float(b["hgbr_short"].predict(X_last)[0]) + float(b["mlp_short"].predict(X_sc)[0])) / 3.0
+        sl_d = b["sl_mult"] * float(feat_df["atr14"].iloc[-1])
+        bar_ts = str(feat_df.index[-1])
+        print(f"  [5M_{inst}] Q_L={ql:+.3f} | Q_S={qs:+.3f} | Bar={bar_ts}")
+
+        if sl_d < b["min_sl"]:
+            continue
+
+        # 1. RL5M (24/5)
+        if do_rl3:
+            if ql > rl3_tau and ql > qs:
+                sigs.append((rl3_tag, inst, 1, sl_d, rl3_rp, b["max_hours"], bar_ts, False))
+            elif qs > rl3_tau and qs > ql:
+                sigs.append((rl3_tag, inst, -1, sl_d, rl3_rp, b["max_hours"], bar_ts, False))
+
+        # 2. NY ORB 13:30-14:00 UTC -> 14:00-16:30 UTC
+        last_ts = feat_df.index[-1]
+        hr_dec = last_ts.hour + last_ts.minute / 60.0
+        if 14.0 <= hr_dec <= 16.5:
+            today_df = feat_df[feat_df.index.date == last_ts.date()]
+            or_df = today_df[(today_df.index.hour + today_df.index.minute / 60.0 >= 13.5) & (today_df.index.hour + today_df.index.minute / 60.0 < 14.0)]
+            if len(or_df) > 0:
+                orb_h = float(or_df["High"].max())
+                orb_l = float(or_df["Low"].min())
+                last_r = feat_df.iloc[-1]
+                if last_r["Close"] > orb_h and last_r["body_ratio"] > 0.25 and last_r["4h_dist200"] > 0 and ql > orb_tau:
+                    sigs.append((orb_tag, inst, 1, sl_d, orb_rp, b["max_hours"], bar_ts, False))
+                elif last_r["Close"] < orb_l and last_r["body_ratio"] < -0.25 and last_r["4h_dist200"] < 0 and qs > orb_tau:
+                    sigs.append((orb_tag, inst, -1, sl_d, orb_rp, b["max_hours"], bar_ts, False))
+    return sigs
+
+
 def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r") as f:
@@ -362,6 +417,8 @@ def run_cycle(client: OandaClient, scale: float, dry_run: bool):
     raw_nas_h1 = client.get_candles("NAS100_USD", "H1", 4000)
     raw_xau_m15 = client.get_candles("XAU_USD", "M15", 1500)
     raw_nas_m15 = client.get_candles("NAS100_USD", "M15", 1500)
+    raw_xau_m5 = client.get_candles("XAU_USD", "M5", 1500)
+    raw_nas_m5 = client.get_candles("NAS100_USD", "M5", 1500)
     state = load_state()
 
     open_ids = {tr["id"] for tr in open_trades}
@@ -396,7 +453,11 @@ def run_cycle(client: OandaClient, scale: float, dry_run: bool):
             if not dry_run:
                 client.close_trade(tr["id"])
 
-    sigs = eval_big_tf_signals(raw_xau_h1, raw_nas_h1) + eval_rl15m_signals(raw_xau_m15, raw_nas_m15, raw_xau_h1, raw_nas_h1)
+    sigs = (
+        eval_big_tf_signals(raw_xau_h1, raw_nas_h1)
+        + eval_rl15m_signals(raw_xau_m15, raw_nas_m15, raw_xau_h1, raw_nas_h1)
+        + eval_5m_signals(raw_xau_m5, raw_nas_m5, raw_xau_h1, raw_nas_h1)
+    )
     if not sigs:
         print("  No new engine signals on latest closed bars.")
     for tag, inst, side, sl_d, base_rp, max_hours, bar_ts, use_scale in sigs:
