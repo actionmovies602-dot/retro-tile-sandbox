@@ -173,10 +173,10 @@ def build_rl15m_features(raw_m15: pd.DataFrame, raw_h1: pd.DataFrame) -> pd.Data
         htf_ema50 = htf["Close"].ewm(span=50, adjust=False).mean()
         htf_ema200 = htf["Close"].ewm(span=200, adjust=False).mean()
         feat_htf = pd.DataFrame({
-            f"{tf_name}_ret": ((htf["Close"] - htf["Open"]) / htf_atr).shift(1),
-            f"{tf_name}_dist50": ((htf["Close"] - htf_ema50) / htf_atr).shift(1),
-            f"{tf_name}_dist200": ((htf["Close"] - htf_ema200) / htf_atr).shift(1),
-        }, index=htf.index).reindex(d.index, method="ffill")
+            f"{tf_name}_ret": ((htf["Close"] - htf["Open"]) / htf_atr).values,
+            f"{tf_name}_dist50": ((htf["Close"] - htf_ema50) / htf_atr).values,
+            f"{tf_name}_dist200": ((htf["Close"] - htf_ema200) / htf_atr).values,
+        }, index=htf.index + pd.Timedelta(hours=tf_hrs)).reindex(d.index, method="ffill")
         d = pd.concat([d, feat_htf], axis=1)
 
     return d.dropna()
