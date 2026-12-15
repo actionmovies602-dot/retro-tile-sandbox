@@ -1,0 +1,46 @@
+name: Tile Grid Sync
+
+on:
+  schedule:
+    - cron: '*/5 13-22 * * 1-5'
+    - cron: '0 0-12,23 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tile-grid-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: src/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r src/requirements.txt
+
+      - name: Restore state cache
+        uses: actions/cache@v4
+        with:
+          path: src/results/worker_state.json
+          key: tile-state-${{ github.run_id }}
+          restore-keys: |
+            tile-state-
+
+      - name: Run tile task
+        env:
+          OANDA_API_KEY: ${{ secrets.OANDA_API_KEY }}
+          OANDA_ACCOUNTS_JSON: ${{ secrets.OANDA_ACCOUNTS_JSON }}
+        run: |
+          PYTHONPATH="src" python src/tile_worker.py --once
