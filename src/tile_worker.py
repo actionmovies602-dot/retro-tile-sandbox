@@ -21,7 +21,7 @@ STATE_FILE = os.path.join(SCRIPT_DIR, "results", "worker_state.json")
 NY_TZ = ZoneInfo("America/New_York")
 
 INST_META = {
-    "XAU_USD":    {"px_prec": 2, "units_prec": 1, "min_units": 0.10, "quote": "USD"},
+    "XAU_USD":    {"px_prec": 3, "units_prec": 1, "min_units": 0.10, "quote": "USD"},
     "NAS100_USD": {"px_prec": 1, "units_prec": 2, "min_units": 0.01, "quote": "USD"},
     "SPX500_USD": {"px_prec": 1, "units_prec": 2, "min_units": 0.01, "quote": "USD"},
 }
@@ -278,13 +278,14 @@ def eval_all_signals(client: OandaClient) -> list:
     dx5["er24"] = (dx5["Close"] - dx5["Close"].shift(24)).abs() / (dx5["Close"].diff().abs().rolling(24).sum() + 1e-9)
     dx5["d1_d"] = get_trend("XAU_USD", "D1", dx5.index)
     dx5 = dx5.dropna()
-    if len(dx5) >= 3:
-        r, p = dx5.iloc[-1], dx5.iloc[-2]
-        if not (16.75 <= float(r["ny_hr"]) <= 17.25) and r["er24"] >= 0.18:
-            if r["d1_d"] == 1 and r["Close"] > r["dh216"] and p["Close"] <= p["dh216"]:
-                sigs.append(("XAU_5M_ED18H", 1, float(r["atr14"]), str(dx5.index[-1]), 5))
-            elif r["d1_d"] == -1 and r["Close"] < r["dl216"] and p["Close"] >= p["dl216"]:
-                sigs.append(("XAU_5M_ED18H", -1, float(r["atr14"]), str(dx5.index[-1]), 5))
+    if len(dx5) >= 4:
+        for k_off in (-2, -1):
+            r, p = dx5.iloc[k_off], dx5.iloc[k_off - 1]
+            if not (16.75 <= float(r["ny_hr"]) <= 17.25) and r["er24"] >= 0.18:
+                if r["d1_d"] == 1 and r["Close"] > r["dh216"] and p["Close"] <= p["dh216"]:
+                    sigs.append(("XAU_5M_ED18H", 1, float(r["atr14"]), str(dx5.index[k_off]), 5))
+                elif r["d1_d"] == -1 and r["Close"] < r["dl216"] and p["Close"] >= p["dl216"]:
+                    sigs.append(("XAU_5M_ED18H", -1, float(r["atr14"]), str(dx5.index[k_off]), 5))
 
     # 4. NAS100 & SPX500 Intraday NY Engines
     dn30 = add_common_ind(client.get_candles("NAS100_USD", "M30", 150))
@@ -323,15 +324,16 @@ def eval_all_signals(client: OandaClient) -> list:
     dn5["er48"] = (dn5["Close"] - dn5["Close"].shift(48)).abs() / (dn5["Close"].diff().abs().rolling(48).sum() + 1e-9)
     dn5["h4_d"] = get_trend("NAS100_USD", "H4", dn5.index)
     dn5 = dn5.dropna()
-    if len(dn5) >= 3:
-        r, p = dn5.iloc[-1], dn5.iloc[-2]
-        ts5 = str(dn5.index[-1]); atr5 = float(r["atr14"])
-        if 9.5 <= float(r["ny_hr"]) <= 15.75 and r["er48"] >= 0.20:
-            for n, tag in [(144, "NAS_5M_ED144"), (288, "NAS_5M_ED288")]:
-                if r["h4_d"] == 1 and r["Close"] > r[f"dh{n}"] and p["Close"] <= p[f"dh{n}"]:
-                    sigs.append((tag, 1, atr5, ts5, 5))
-                elif r["h4_d"] == -1 and r["Close"] < r[f"dl{n}"] and p["Close"] >= p[f"dl{n}"]:
-                    sigs.append((tag, -1, atr5, ts5, 5))
+    if len(dn5) >= 4:
+        for k_off in (-2, -1):
+            r, p = dn5.iloc[k_off], dn5.iloc[k_off - 1]
+            ts5 = str(dn5.index[k_off]); atr5 = float(r["atr14"])
+            if 9.5 <= float(r["ny_hr"]) <= 15.75 and r["er48"] >= 0.20:
+                for n, tag in [(144, "NAS_5M_ED144"), (288, "NAS_5M_ED288")]:
+                    if r["h4_d"] == 1 and r["Close"] > r[f"dh{n}"] and p["Close"] <= p[f"dh{n}"]:
+                        sigs.append((tag, 1, atr5, ts5, 5))
+                    elif r["h4_d"] == -1 and r["Close"] < r[f"dl{n}"] and p["Close"] >= p[f"dl{n}"]:
+                        sigs.append((tag, -1, atr5, ts5, 5))
 
     ds15 = add_common_ind(client.get_candles("SPX500_USD", "M15", 250))
     ds15["dh96"] = ds15["High"].shift(1).rolling(96).max()
@@ -412,18 +414,27 @@ def run_cycle(client: OandaClient, dry_run: bool = False):
             if meta["flat_ny"] is not None and ny_hr >= meta["flat_ny"] and ny_hr < 17.25:
                 print(f"    -> [{acc_key}] EOD Flat ({meta['flat_ny']:.2f} ET) closing {tag} ({tid})", flush=True)
                 if not dry_run:
-                    client.close_trade(aid, tid)
+                    try:
+                        client.close_trade(aid, tid)
+                    except Exception as e:
+                        print(f"    [WARN] close_trade EOD failed ({acc_key}:{tag}): {e}", flush=True)
             elif age_h >= meta["max_h"]:
                 print(f"    -> [{acc_key}] MaxHold ({meta['max_h']}h) closing {tag} ({tid})", flush=True)
                 if not dry_run:
-                    client.close_trade(aid, tid)
+                    try:
+                        client.close_trade(aid, tid)
+                    except Exception as e:
+                        print(f"    [WARN] close_trade MaxHold failed ({acc_key}:{tag}): {e}", flush=True)
             elif meta["be"] and (not meta["be_done"]) and r_now >= 1.0:
                 new_sl = entry + side * 0.05 * sl_d
                 if (side == 1 and new_sl > cur_sl) or (side == -1 and new_sl < cur_sl):
                     print(f"    -> [{acc_key}] BE (+0.05R) {tag} ({tid}): {cur_sl:.3f} -> {new_sl:.3f}", flush=True)
                     if not dry_run:
-                        client.move_sl(aid, tid, inst, new_sl)
-                        meta["be_done"] = True
+                        try:
+                            client.move_sl(aid, tid, inst, new_sl)
+                            meta["be_done"] = True
+                        except Exception as e:
+                            print(f"    [WARN] move_sl BE failed ({acc_key}:{tag}): {e}", flush=True)
 
     sigs = eval_all_signals(client)
     print(f"  Evaluated signals on closed bars: {len(sigs)} active", flush=True)
@@ -436,8 +447,9 @@ def run_cycle(client: OandaClient, dry_run: bool = False):
         if (now_utc - close_dt).total_seconds() > max(900, tf_min * 60):
             continue
 
+        min_sl_pct = 0.0005 if tag in ("XAU_30M_D72", "XAU_30M_D36") else 0.0003
         sl_d = spec["sl_m"] * atr_val
-        if sl_d <= 0 or sl_d < 0.0003 * prices[inst]["mid"]:
+        if sl_d <= 0 or sl_d < min_sl_pct * prices[inst]["mid"]:
             continue
 
         for acc_key, aid in accounts.items():
@@ -445,13 +457,20 @@ def run_cycle(client: OandaClient, dry_run: bool = False):
             if tag not in prof["engines"]:
                 continue
             dedup_key = f"{acc_key}:{tag}"
-            if state["last_bar"].get(dedup_key) == bar_ts:
+            prev_ts = state["last_bar"].get(dedup_key)
+            if prev_ts and bar_ts <= prev_ts:
                 continue
 
-            # Only cap same-direction slots; never block a strategy due to another engine!
+            open_inst = [tr for tr in trades_by_acc[acc_key] if tr["instrument"] == inst]
+            opp = any((1 if float(tr["currentUnits"]) > 0 else -1) != side for tr in open_inst)
+            if opp:
+                print(f"  SKIP [{acc_key}:{tag}] Zero-hedge opposite position open on {inst}", flush=True)
+                state["last_bar"][dedup_key] = bar_ts
+                continue
+
             open_same = [
-                tr for tr in trades_by_acc[acc_key]
-                if tr["instrument"] == inst and (1 if float(tr["currentUnits"]) > 0 else -1) == side
+                tr for tr in open_inst
+                if (1 if float(tr["currentUnits"]) > 0 else -1) == side
             ]
             if len(open_same) >= prof["caps"].get(inst, 4):
                 print(f"  SKIP [{acc_key}:{tag}] Same-dir cap ({prof['caps'][inst]}) reached on {inst}", flush=True)
@@ -484,6 +503,9 @@ def run_cycle(client: OandaClient, dry_run: bool = False):
                     print(f"  [WARN] place_order failed ({acc_key}:{tag}): {e}", flush=True)
 
     if not dry_run:
+        # Prune closed trade IDs from state so worker_state.json stays compact
+        open_ids = {tr["id"] for trs in trades_by_acc.values() for tr in trs}
+        state["trades"] = {tid: m for tid, m in state["trades"].items() if tid in open_ids}
         save_state(state)
 
 
