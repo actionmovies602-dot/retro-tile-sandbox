@@ -122,8 +122,11 @@ class OandaClient:
             out[p["instrument"]] = {"bid": bid, "ask": ask, "mid": 0.5 * (bid + ask), "spread": ask - bid}
         return out
 
-    def get_candles(self, inst: str, gran: str, count: int) -> pd.DataFrame:
-        r = self.sess.get(f"{BASE_URL}/instruments/{inst}/candles", params={"granularity": gran, "count": count, "price": "M"}, timeout=20)
+    def get_candles(self, inst: str, gran: str, count: int, to_time: str | None = None) -> pd.DataFrame:
+        params = {"granularity": gran, "count": count, "price": "M"}
+        if to_time:
+            params["to"] = to_time
+        r = self.sess.get(f"{BASE_URL}/instruments/{inst}/candles", params=params, timeout=20)
         r.raise_for_status()
         rows = []
         for c in r.json().get("candles", []):
@@ -134,6 +137,18 @@ class OandaClient:
         df = pd.DataFrame(rows, columns=["Datetime", "Open", "High", "Low", "Close", "Volume"])
         df["Datetime"] = pd.to_datetime(df["Datetime"], utc=True)
         return df.set_index("Datetime").sort_index()
+
+    def get_candles_deep_h1(self, inst: str, pages: int = 2) -> pd.DataFrame:
+        chunks = []
+        to_t = None
+        for _ in range(pages):
+            df_c = self.get_candles(inst, "H1", 5000, to_time=to_t)
+            if df_c.empty:
+                break
+            chunks.append(df_c)
+            to_t = df_c.index[0].strftime("%Y-%m-%dT%H:%M:%SZ")
+        out = pd.concat(chunks).sort_index()
+        return out[~out.index.duplicated(keep="first")]
 
     def place_order(self, aid: str, inst: str, units: float, sl_px: float, tp_px: float | None, tag: str) -> dict:
         meta = INST_META[inst]
@@ -202,9 +217,9 @@ def add_common_ind(df: pd.DataFrame) -> pd.DataFrame:
 def eval_all_signals(client: OandaClient) -> list:
     sigs = []
     h1_data = {
-        "XAU_USD":    client.get_candles("XAU_USD", "H1", 5000),
-        "NAS100_USD": client.get_candles("NAS100_USD", "H1", 5000),
-        "SPX500_USD": client.get_candles("SPX500_USD", "H1", 5000),
+        "XAU_USD":    client.get_candles_deep_h1("XAU_USD", pages=2),
+        "NAS100_USD": client.get_candles_deep_h1("NAS100_USD", pages=2),
+        "SPX500_USD": client.get_candles_deep_h1("SPX500_USD", pages=2),
     }
 
     htf_trends = {}
@@ -281,10 +296,10 @@ def eval_all_signals(client: OandaClient) -> list:
     if len(dn30) >= 3:
         r, p = dn30.iloc[-1], dn30.iloc[-2]
         hr = float(r["ny_hr"])
-        if ((9.5 <= hr <= 11.75) or (13.5 <= hr <= 15.75)) and r["er20"] >= 0.20:
-            if r["h4_d"] == 1 and r["Close"] > r["dh8"] and p["Close"] <= p["dh8"]:
+        if ((9.5 <= hr < 11.75) or (13.5 <= hr < 15.75)) and r["er20"] >= 0.20:
+            if r["h4_d"] == 1 and r["Close"] > r["dh8"]:
                 sigs.append(("NAS_30M_ED8", 1, float(r["atr14"]), str(dn30.index[-1]), 30))
-            elif r["h4_d"] == -1 and r["Close"] < r["dl8"] and p["Close"] >= p["dl8"]:
+            elif r["h4_d"] == -1 and r["Close"] < r["dl8"]:
                 sigs.append(("NAS_30M_ED8", -1, float(r["atr14"]), str(dn30.index[-1]), 30))
 
     dn15 = add_common_ind(client.get_candles("NAS100_USD", "M15", 300))
