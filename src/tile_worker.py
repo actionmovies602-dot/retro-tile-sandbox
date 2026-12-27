@@ -1,12 +1,13 @@
 """
-Grid Metric & Periodic Execution Worker
-=====================================
-Runs scheduled multi-timeframe evaluations across configured endpoints.
+Multi-Account Zero-Hedge OANDA Demo Execution Worker
+====================================================
+Runs verified Zero-ML strategies across 6 OANDA demo accounts (111-666)
+with strict per-account per-symbol Zero-Hedge, exact trailing-stop/BE/EOD-flat
+trade management, and GBP/USD/EUR account-currency risk sizing.
 """
 import argparse
 import json
 import os
-import pickle
 import time
 from zoneinfo import ZoneInfo
 
@@ -17,8 +18,70 @@ import requests
 BASE_URL = "https://api-fxpractice.oanda.com/v3"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(SCRIPT_DIR, "results", "worker_state.json")
-MODELS_DIR = os.path.join(SCRIPT_DIR, "models") if os.path.exists(os.path.join(SCRIPT_DIR, "models")) else os.path.join(SCRIPT_DIR, "data")
 NY_TZ = ZoneInfo("America/New_York")
+
+INST_META = {
+    "XAU_USD":    {"px_prec": 2, "units_prec": 1, "min_units": 0.10, "quote": "USD"},
+    "NAS100_USD": {"px_prec": 1, "units_prec": 2, "min_units": 0.01, "quote": "USD"},
+    "SPX500_USD": {"px_prec": 1, "units_prec": 2, "min_units": 0.01, "quote": "USD"},
+    "XAG_USD":    {"px_prec": 4, "units_prec": 0, "min_units": 1.0,  "quote": "USD"},
+}
+
+# Engine definitions (100% parity with 5m-exact backtested rules)
+ENGINES = {
+    "XAU_5M_COMEX":  {"inst": "XAU_USD",    "tf": "M5",  "sl_m": 6.0, "tp_r": 0.0, "trail_m": 3.78,  "be": False, "max_h": 64.0, "flat_ny": None},
+    "XAU_15M_LON":   {"inst": "XAU_USD",    "tf": "M15", "sl_m": 4.5, "tp_r": 0.0, "trail_m": 2.835, "be": False, "max_h": 64.0, "flat_ny": None},
+    "XAU_1H_SWEEP":  {"inst": "XAU_USD",    "tf": "H1",  "sl_m": 2.0, "tp_r": 2.5, "trail_m": 0.0,   "be": True,  "max_h": 12.0, "flat_ny": 16.50},
+    "XAU_30M_PRE":   {"inst": "XAU_USD",    "tf": "M30", "sl_m": 3.5, "tp_r": 0.0, "trail_m": 2.205, "be": False, "max_h": 64.0, "flat_ny": None},
+    "XAU_1H_PDH":    {"inst": "XAU_USD",    "tf": "H1",  "sl_m": 2.5, "tp_r": 0.0, "trail_m": 1.575, "be": False, "max_h": 64.0, "flat_ny": None},
+    "XAU_1H_VWAP":   {"inst": "XAU_USD",    "tf": "H1",  "sl_m": 2.5, "tp_r": 0.0, "trail_m": 1.575, "be": False, "max_h": 64.0, "flat_ny": None},
+    "XAU_30M_D72":   {"inst": "XAU_USD",    "tf": "M30", "sl_m": 3.5, "tp_r": 3.0, "trail_m": 0.0,   "be": False, "max_h": 48.0, "flat_ny": None},
+    "NAS_30M_ED8":   {"inst": "NAS100_USD", "tf": "M30", "sl_m": 2.0, "tp_r": 3.0, "trail_m": 0.0,   "be": True,  "max_h": 7.0,  "flat_ny": 16.75},
+    "NAS_15M_D144":  {"inst": "NAS100_USD", "tf": "M15", "sl_m": 2.0, "tp_r": 3.0, "trail_m": 0.0,   "be": True,  "max_h": 5.0,  "flat_ny": 16.75},
+    "NAS_5M_ED144":  {"inst": "NAS100_USD", "tf": "M5",  "sl_m": 2.5, "tp_r": 3.0, "trail_m": 0.0,   "be": True,  "max_h": 6.0,  "flat_ny": 16.75},
+    "SPX_15M_D24":   {"inst": "SPX500_USD", "tf": "M15", "sl_m": 2.0, "tp_r": 3.0, "trail_m": 0.0,   "be": True,  "max_h": 10.0, "flat_ny": 16.75},
+    "XAG_1H_ED24":   {"inst": "XAG_USD",    "tf": "H1",  "sl_m": 2.5, "tp_r": 0.0, "trail_m": 1.60,  "be": False, "max_h": 64.0, "flat_ny": None},
+}
+
+# Account portfolio assignments (24-91+ trades/month OOS, strict Zero-Hedge per asset)
+ACCOUNT_PROFILES = {
+    "111": {
+        "name": "PORT_A_ALL_WEATHER_CORE",
+        "risk": 0.005,
+        "caps": {"XAU_USD": 5, "NAS100_USD": 4, "SPX500_USD": 4, "XAG_USD": 2},
+        "engines": ["XAU_5M_COMEX", "XAU_15M_LON", "XAU_1H_SWEEP", "XAU_30M_PRE", "XAU_1H_PDH", "XAU_1H_VWAP", "NAS_30M_ED8", "SPX_15M_D24", "XAG_1H_ED24"],
+    },
+    "222": {
+        "name": "PORT_B_FAST_PASS_BALANCED",
+        "risk": 0.005,
+        "caps": {"XAU_USD": 5, "NAS100_USD": 5, "SPX500_USD": 4, "XAG_USD": 2},
+        "engines": ["XAU_5M_COMEX", "XAU_15M_LON", "XAU_1H_SWEEP", "XAU_30M_PRE", "XAU_1H_PDH", "XAU_1H_VWAP", "NAS_30M_ED8", "NAS_15M_D144", "SPX_15M_D24", "XAG_1H_ED24"],
+    },
+    "333": {
+        "name": "PORT_C_TURBO_BURN_CHURN",
+        "risk": 0.0035,
+        "caps": {"XAU_USD": 6, "NAS100_USD": 6, "SPX500_USD": 4, "XAG_USD": 2},
+        "engines": ["XAU_5M_COMEX", "XAU_15M_LON", "XAU_1H_SWEEP", "XAU_30M_PRE", "XAU_1H_PDH", "XAU_1H_VWAP", "XAU_30M_D72", "NAS_30M_ED8", "NAS_15M_D144", "NAS_5M_ED144", "SPX_15M_D24", "XAG_1H_ED24"],
+    },
+    "444": {
+        "name": "GOLD_AW_V2_CAP5",
+        "risk": 0.005,
+        "caps": {"XAU_USD": 5},
+        "engines": ["XAU_5M_COMEX", "XAU_15M_LON", "XAU_1H_SWEEP", "XAU_30M_PRE", "XAU_1H_PDH", "XAU_1H_VWAP"],
+    },
+    "555": {
+        "name": "GOLD_HF_MAX_A",
+        "risk": 0.005,
+        "caps": {"XAU_USD": 5},
+        "engines": ["XAU_5M_COMEX", "XAU_15M_LON", "XAU_1H_SWEEP", "XAU_30M_PRE", "XAU_30M_D72"],
+    },
+    "666": {
+        "name": "PORT_D_METALS_PLUS_SPX",
+        "risk": 0.005,
+        "caps": {"XAU_USD": 5, "SPX500_USD": 4, "XAG_USD": 2},
+        "engines": ["XAU_5M_COMEX", "XAU_15M_LON", "XAU_1H_SWEEP", "XAU_30M_PRE", "XAU_1H_PDH", "XAU_1H_VWAP", "SPX_15M_D24", "XAG_1H_ED24"],
+    },
+}
 
 
 def _load_accounts() -> dict:
@@ -27,365 +90,32 @@ def _load_accounts() -> dict:
         return json.loads(raw_env)
     loc_p = os.path.join(SCRIPT_DIR, "local_accounts.json")
     if os.path.exists(loc_p):
-        with open(loc_p, "r") as f:
+        with open(loc_p, "r", encoding="utf-8") as f:
             return json.load(f)
     raise RuntimeError("Set OANDA_ACCOUNTS_JSON or create local_accounts.json")
 
 
-ACCOUNTS = _load_accounts()
-
-INST_META = {
-    "NAS100_USD": {"px_prec": 1, "units_prec": 2, "min_units": 0.01, "quote": "USD"},
-    "DE30_EUR":   {"px_prec": 1, "units_prec": 2, "min_units": 0.01, "quote": "EUR"},
-    "XAU_USD":    {"px_prec": 2, "units_prec": 1, "min_units": 0.10, "quote": "USD"},
-}
-
-ENG_SPECS = {
-    "NAS15M_U4_Q4":     {"acc": "T1_PORTFOLIO", "inst": "NAS100_USD", "risk": 0.005, "tp_mult": 3.0, "max_hours": 6.0,   "flat_et": True},
-    "DE30_4H_SYMMR":    {"acc": "T1_PORTFOLIO", "inst": "DE30_EUR",   "risk": 0.005, "tp_mult": 2.5, "max_hours": 80.0,  "flat_et": False},
-    "XAU_8H_REGIME":    {"acc": "T1_PORTFOLIO", "inst": "XAU_USD",    "risk": 0.005, "tp_mult": 2.5, "max_hours": 144.0, "flat_et": False},
-    "NAS10M_U4_Q4":     {"acc": "NAS10M_HF",    "inst": "NAS100_USD", "risk": 0.005, "tp_mult": 3.0, "max_hours": 4.0,   "flat_et": True},
-    "NAS30M_U4_PURG":   {"acc": "NAS30M_PURG",  "inst": "NAS100_USD", "risk": 0.005, "tp_mult": 3.0, "max_hours": 7.0,   "flat_et": True},
-    "NAS15M_VWAP_BASE": {"acc": "NAS15M_VWAP",  "inst": "NAS100_USD", "risk": 0.005, "tp_mult": 3.0, "max_hours": 6.0,   "flat_et": True},
-}
-
-
-# ---------------------------------------------------------------------------
-# Strictly Causal Higher-TF Features (DE30 4H SymMR & XAU 8H Regime)
-# ---------------------------------------------------------------------------
-def build_htf_features(raw_h1: pd.DataFrame, tf_rule: str) -> pd.DataFrame:
-    tf_hours = int(tf_rule.replace("h", ""))
-    last_h1_close = raw_h1.index[-1] + pd.Timedelta(hours=1)
-    df = raw_h1.resample(tf_rule, label="left", closed="left").agg(
-        {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
-    ).dropna()
-    df = df[(df.index + pd.Timedelta(hours=tf_hours)) <= last_h1_close].copy()
-
-    hl = df["High"] - df["Low"]
-    hc = (df["High"] - df["Close"].shift(1)).abs()
-    lc = (df["Low"] - df["Close"].shift(1)).abs()
-    tr = pd.concat([hl, hc, lc], axis=1).max(axis=1)
-    df["atr14"] = tr.rolling(14).mean()
-    df["ema50"] = df["Close"].ewm(span=50, adjust=False).mean()
-    df["ema200"] = df["Close"].ewm(span=200, adjust=False).mean()
-
-    delta = df["Close"].diff()
-    g2 = delta.clip(lower=0).rolling(2).mean()
-    l2 = (-delta.clip(upper=0)).rolling(2).mean()
-    df["rsi2"] = 100.0 - (100.0 / (1.0 + g2 / (l2 + 1e-9)))
-
-    sma20 = df["Close"].rolling(20).mean()
-    std20 = df["Close"].rolling(20).std()
-    df["z20"] = (df["Close"] - sma20) / (std20 + 1e-9)
-
-    up_m = df["High"].diff()
-    dn_m = -df["Low"].diff()
-    p_dm = np.where((up_m > dn_m) & (up_m > 0), up_m, 0.0)
-    m_dm = np.where((dn_m > up_m) & (dn_m > 0), dn_m, 0.0)
-    p_di = 100.0 * pd.Series(p_dm, index=df.index).rolling(14).mean() / (df["atr14"] + 1e-9)
-    m_di = 100.0 * pd.Series(m_dm, index=df.index).rolling(14).mean() / (df["atr14"] + 1e-9)
-    df["adx14"] = (100.0 * (p_di - m_di).abs() / (p_di + m_di + 1e-9)).rolling(14).mean()
-    return df.dropna()
-
-
-def eval_htf_signals(raw_de_h1: pd.DataFrame, raw_xau_h1: pd.DataFrame):
-    sigs = []
-    # 1. DE30_4H_SymMR (SL 2.0*ATR, TP 2.5R, BE@1R->+0.05R, Max 20*4h=80h)
-    d_de = build_htf_features(raw_de_h1, "4h")
-    if len(d_de) >= 5:
-        r, prev = d_de.iloc[-1], d_de.iloc[-2]
-        bl = (r["adx14"] < 25.0) and (prev["z20"] < -1.8) and (r["Close"] > r["Open"])
-        bs = (r["adx14"] < 25.0) and (prev["z20"] > 1.8) and (r["Close"] < r["Open"])
-        sl_d = 2.0 * float(r["atr14"])
-        if (bl ^ bs) and sl_d >= 0.0003 * float(r["Close"]):
-            sigs.append(("DE30_4H_SYMMR", 1 if bl else -1, sl_d, str(d_de.index[-1]), "4h"))
-
-    # 2. XAU_8H_Regime (SL 1.6*ATR, TP 2.5R, BE@1R->+0.05R, Max 18*8h=144h)
-    d_x = build_htf_features(raw_xau_h1, "8h")
-    if len(d_x) >= 5:
-        r, prev = d_x.iloc[-1], d_x.iloc[-2]
-        bl = ((r["Close"] > r["ema200"]) and (prev["rsi2"] < 20.0) and (r["Close"] > r["Open"])) or (
-            (r["adx14"] < 25.0) and (prev["z20"] < -1.8) and (r["Close"] > r["Open"])
-        )
-        bs = (r["adx14"] < 25.0) and (prev["z20"] > 1.8) and (r["Close"] < r["Open"])
-        sl_d = 1.6 * float(r["atr14"])
-        if (bl ^ bs) and sl_d >= 0.0003 * float(r["Close"]):
-            sigs.append(("XAU_8H_REGIME", 1 if bl else -1, sl_d, str(d_x.index[-1]), "8h"))
-
-    return sigs
-
-
-# ---------------------------------------------------------------------------
-# Strictly Causal Intraday Features (10m / 15m / 30m Parity w/ Backtests)
-# ---------------------------------------------------------------------------
-def build_mtf_base_live(raw_m5: pd.DataFrame, raw_h1: pd.DataFrame, tf_rule: str, drop_cols: bool = False):
-    tf_mins = int(tf_rule.replace("min", ""))
-    last_m5_close = raw_m5.index[-1] + pd.Timedelta(minutes=5)
-    df = raw_m5.resample(tf_rule, label="left", closed="left").agg(
-        {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
-    ).dropna()
-    df = df[(df.index + pd.Timedelta(minutes=tf_mins)) <= last_m5_close].copy()
-
-    hl = df["High"] - df["Low"]
-    hc = (df["High"] - df["Close"].shift(1)).abs()
-    lc = (df["Low"] - df["Close"].shift(1)).abs()
-    tr = pd.concat([hl, hc, lc], axis=1).max(axis=1)
-    df["atr14"] = tr.rolling(14).mean()
-    df["atr50"] = tr.rolling(50).mean()
-    atr = df["atr14"] + 1e-9
-
-    df["vol_ratio"] = df["atr14"] / (df["atr50"] + 1e-9)
-    df["vol_pct"] = df["atr14"] / (df["Close"] + 1e-9)
-    df["body_ratio"] = (df["Close"] - df["Open"]) / (hl + 1e-9)
-    df["up_wick"] = (df["High"] - df[["Open", "Close"]].max(axis=1)) / (hl + 1e-9)
-    df["dn_wick"] = (df[["Open", "Close"]].min(axis=1) - df["Low"]) / (hl + 1e-9)
-
-    for k in (1, 2, 4, 8, 16):
-        df[f"ret_{k}"] = (df["Close"] - df["Close"].shift(k)) / atr
-    for span in (10, 20, 50, 200):
-        ema = df["Close"].ewm(span=span, adjust=False).mean()
-        df[f"dist_ema{span}"] = (df["Close"] - ema) / atr
-
-    delta = df["Close"].diff()
-    g2 = delta.clip(lower=0).rolling(2).mean()
-    l2 = (-delta.clip(upper=0)).rolling(2).mean()
-    df["rsi2"] = 100.0 - (100.0 / (1.0 + g2 / (l2 + 1e-9)))
-    g14 = delta.clip(lower=0).rolling(14).mean()
-    l14 = (-delta.clip(upper=0)).rolling(14).mean()
-    df["rsi14"] = 100.0 - (100.0 / (1.0 + g14 / (l14 + 1e-9)))
-
-    sma20 = df["Close"].rolling(20).mean()
-    std20 = df["Close"].rolling(20).std()
-    df["z20"] = (df["Close"] - sma20) / (std20 + 1e-9)
-
-    # Higher-TF causal 4h and 1d from completed H1 bars (no future bar bleed, zero double-shift)
-    last_h1_close = raw_h1.index[-1] + pd.Timedelta(hours=1)
-    h4 = raw_h1.resample("4h", label="left", closed="left").agg({"High": "max", "Low": "min", "Close": "last"}).dropna()
-    h4["h4_d50_m"] = (h4["Close"] - h4["Close"].ewm(span=50, adjust=False).mean()) / (h4["Close"] + 1e-9)
-    h4["h4_d200_m"] = (h4["Close"] - h4["Close"].ewm(span=200, adjust=False).mean()) / (h4["Close"] + 1e-9)
-    h4_comp = h4[(h4.index + pd.Timedelta(hours=4)) <= last_h1_close]
-    df["h4_d50"] = pd.Series(h4_comp["h4_d50_m"].to_numpy(), index=h4_comp.index + pd.Timedelta(hours=4)).reindex(df.index, method="ffill")
-    df["h4_d200"] = pd.Series(h4_comp["h4_d200_m"].to_numpy(), index=h4_comp.index + pd.Timedelta(hours=4)).reindex(df.index, method="ffill")
-
-    d1 = raw_h1.resample("1d", label="left", closed="left").agg({"High": "max", "Low": "min", "Close": "last"}).dropna()
-    d1["d1_ret1"] = d1["Close"].pct_change(1)
-    d1["d1_rng"] = (d1["High"] - d1["Low"]) / (d1["Close"] + 1e-9)
-    d1_comp = d1[(d1.index + pd.Timedelta(days=1)) <= last_h1_close]
-    df["d1_ret1"] = pd.Series(d1_comp["d1_ret1"].to_numpy(), index=d1_comp.index + pd.Timedelta(days=1)).reindex(df.index, method="ffill")
-    df["d1_rng"] = pd.Series(d1_comp["d1_rng"].to_numpy(), index=d1_comp.index + pd.Timedelta(days=1)).reindex(df.index, method="ffill")
-
-    hrs_utc = df.index.hour + df.index.minute / 60.0
-    df["hr_sin"] = np.sin(2.0 * np.pi * hrs_utc / 24.0)
-    df["hr_cos"] = np.cos(2.0 * np.pi * hrs_utc / 24.0)
-    df["dow"] = df.index.dayofweek / 4.0
-
-    if not drop_cols:
-        return df.dropna()
-    return df
-
-
-def build_nas_intraday_features(raw_nas_m5, raw_spx_m5, raw_us30_m5, raw_xau_m5, raw_nas_h1, tf_rule: str, live_spread: float):
-    df = build_mtf_base_live(raw_nas_m5, raw_nas_h1, tf_rule)
-    loc = df.index.tz_convert(NY_TZ)
-    hrs = loc.hour + loc.minute / 60.0
-    dk = loc.date
-    liq_mask = (hrs >= 10.0) & (hrs <= 15.5)
-
-    # Strictly causal session VWAP
-    tp = (df["High"] + df["Low"] + df["Close"]) / 3.0
-    vol = df["Volume"].clip(lower=1.0)
-    pv = (tp * vol).where(liq_mask, 0.0)
-    vv = vol.where(liq_mask, 0.0)
-    cum_pv = pv.groupby(dk).cumsum()
-    cum_v = vv.groupby(dk).cumsum()
-    vwap = np.where(cum_v > 0, cum_pv / cum_v, df["Close"])
-    df["dist_vwap"] = (df["Close"] - vwap) / (df["atr14"] + 1e-9)
-
-    # Causal completed 1H trend & 4H/D1 from H1 history (available as soon as bar closes!)
-    last_h1_close = raw_nas_h1.index[-1] + pd.Timedelta(hours=1)
-    h1 = raw_nas_h1[(raw_nas_h1.index + pd.Timedelta(hours=1)) <= last_h1_close].copy()
-    h1_ema20 = h1["Close"].ewm(span=20, adjust=False).mean()
-    h1_ema50 = h1["Close"].ewm(span=50, adjust=False).mean()
-    h1_tr = np.maximum(
-        h1["High"] - h1["Low"],
-        np.maximum((h1["High"] - h1["Close"].shift(1)).abs(), (h1["Low"] - h1["Close"].shift(1)).abs()),
-    )
-    h1_atr = h1_tr.rolling(14).mean()
-    df["h1_d20"] = pd.Series(((h1["Close"] - h1_ema20) / (h1_atr + 1e-9)).to_numpy(), index=h1.index + pd.Timedelta(hours=1)).reindex(df.index, method="ffill").fillna(0.0)
-    df["h1_slope"] = pd.Series(((h1_ema20 - h1_ema50) / (h1_atr + 1e-9)).to_numpy(), index=h1.index + pd.Timedelta(hours=1)).reindex(df.index, method="ffill").fillna(0.0)
-
-    h4 = raw_nas_h1.resample("4h", label="left", closed="left").agg({"High": "max", "Low": "min", "Close": "last"}).dropna()
-    h4 = h4[(h4.index + pd.Timedelta(hours=4)) <= last_h1_close].copy()
-    h4_d50_v = h4["Close"] - h4["Close"].ewm(span=50, adjust=False).mean()
-    df["h4_d50"] = pd.Series(h4_d50_v.to_numpy(), index=h4.index + pd.Timedelta(hours=4)).reindex(df.index, method="ffill").fillna(0.0)
-
-    d1 = raw_nas_h1.resample("1d", label="left", closed="left").agg({"High": "max", "Low": "min", "Close": "last"}).dropna()
-    d1 = d1[(d1.index + pd.Timedelta(days=1)) <= last_h1_close].copy()
-    d1_d20_v = d1["Close"] - d1["Close"].ewm(span=20, adjust=False).mean()
-    df["d1_d20"] = pd.Series(d1_d20_v.to_numpy(), index=d1.index + pd.Timedelta(days=1)).reindex(df.index, method="ffill").fillna(0.0)
-
-    # Intermarket causal peers at same tf_rule
-    tf_mins = int(tf_rule.replace("min", ""))
-    for pname, raw_p in [("spx", raw_spx_m5), ("us30", raw_us30_m5), ("xau", raw_xau_m5)]:
-        last_p_close = raw_p.index[-1] + pd.Timedelta(minutes=5)
-        sub = raw_p.resample(tf_rule, label="left", closed="left").agg(
-            {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
-        ).dropna()
-        sub = sub[(sub.index + pd.Timedelta(minutes=tf_mins)) <= last_p_close].copy()
-        shl = sub["High"] - sub["Low"]
-        shc = (sub["High"] - sub["Close"].shift(1)).abs()
-        slc = (sub["Low"] - sub["Close"].shift(1)).abs()
-        satr = pd.concat([shl, shc, slc], axis=1).max(axis=1).rolling(14).mean() + 1e-9
-        sema20 = sub["Close"].ewm(span=20, adjust=False).mean()
-        sub["d20"] = (sub["Close"] - sema20) / satr
-        sub["ret4"] = (sub["Close"] - sub["Close"].shift(4)) / satr
-        sub = sub.reindex(df.index, method="ffill")
-        df[f"{pname}_d20"] = sub["d20"].fillna(0.0)
-        df[f"{pname}_ret4"] = sub["ret4"].fillna(0.0)
-
-    df["nas_ret4"] = ((df["Close"] - df["Close"].shift(4)) / (df["atr14"] + 1e-9)).fillna(0.0)
-    df["tgt_ret4"] = df["nas_ret4"]
-    df["rel_spx"] = df["nas_ret4"] - df["spx_ret4"]
-    df["rel_us30"] = df["nas_ret4"] - df["us30_ret4"]
-    df["rel_xau"] = df["nas_ret4"] - df["xau_ret4"]
-
-    # Local NY clock sin/cos & volatility/microstructure features (used by 10m/15m & 30m Purged)
-    df["hr_sin"] = np.sin(2.0 * np.pi * hrs / 24.0)
-    df["hr_cos"] = np.cos(2.0 * np.pi * hrs / 24.0)
-    df["loc_hr_sin"] = df["hr_sin"]
-    df["loc_hr_cos"] = df["hr_cos"]
-    df["atr_rank"] = df["atr14"].rolling(96).rank(pct=True).fillna(0.5)
-    df["sp_atr"] = float(live_spread) / (df["atr14"].to_numpy() + 1e-9)
-
-    c_s = df["Close"]
-    r1 = c_s.pct_change(1)
-    for w in (10, 20):
-        net = (c_s - c_s.shift(w)).abs()
-        tot = c_s.diff().abs().rolling(w).sum() + 1e-9
-        df[f"er_{w}"] = (net / tot).fillna(0.5)
-    v1 = r1.rolling(48).var() + 1e-12
-    v4 = c_s.pct_change(4).rolling(48).var()
-    df["vr_4"] = (v4 / (4.0 * v1)).clip(0.1, 3.0).fillna(1.0)
-    df["skew_24"] = r1.rolling(24).skew().clip(-3.0, 3.0).fillna(0.0)
-    df["atr_rank_240"] = df["atr14"].rolling(240).rank(pct=True).fillna(0.5)
-    hi16, lo16 = df["High"].rolling(16).max(), df["Low"].rolling(16).min()
-    df["chan_pos16"] = ((c_s - lo16) / (hi16 - lo16 + 1e-9)).fillna(0.5)
-
-    # U4 Playbook triggers
-    ny_all = (hrs >= 9.5) & (hrs <= 15.75)
-    lon_mask = (hrs >= 3.0) & (hrs < 9.5)
-    lon_hi = df["High"].where(lon_mask).groupby(dk).transform("max").to_numpy()
-    lon_lo = df["Low"].where(lon_mask).groupby(dk).transform("min").to_numpy()
-
-    o, h, l, c = df["Open"].to_numpy(), df["High"].to_numpy(), df["Low"].to_numpy(), df["Close"].to_numpy()
-    body = np.abs(c - o) / np.maximum(h - l, 1e-9)
-    t_em, h1d = df["dist_ema20"].to_numpy(), df["h1_d20"].to_numpy()
-    d_vwap = df["dist_vwap"].to_numpy()
-    d_vwap_prev = pd.Series(d_vwap).shift(1).to_numpy()
-    hp, lp, cp = df["High"].shift(1).to_numpy(), df["Low"].shift(1).to_numpy(), df["Close"].shift(1).to_numpy()
-
-    vw_l = liq_mask & (t_em > 0) & (d_vwap_prev <= 0.15) & (d_vwap > 0.05) & (c > o) & (body > 0.25)
-    vw_s = liq_mask & (t_em < 0) & (d_vwap_prev >= -0.15) & (d_vwap < -0.05) & (c < o) & (body > 0.25)
-    fvg_l = ny_all & (h1d > 0) & (lp > df["High"].shift(3).to_numpy()) & (l <= hp) & (c > o) & (body > 0.30)
-    fvg_s = ny_all & (h1d < 0) & (hp < df["Low"].shift(3).to_numpy()) & (h >= lp) & (c < o) & (body > 0.30)
-    lbo_l = ny_all & (h1d > 0) & (c > lon_hi) & (cp <= lon_hi) & (body > 0.35)
-    lbo_s = ny_all & (h1d < 0) & (c < lon_lo) & (cp >= lon_lo) & (body > 0.35)
-    ib_p = (pd.Series(h).shift(1) <= pd.Series(h).shift(2)).to_numpy() & (pd.Series(l).shift(1) >= pd.Series(l).shift(2)).to_numpy()
-    ibo_l = ny_all & (h1d > 0) & ib_p & (c > hp) & (c > o) & (body > 0.35)
-    ibo_s = ny_all & (h1d < 0) & ib_p & (c < lp) & (c < o) & (body > 0.35)
-
-    u4_l = vw_l | fvg_l | lbo_l | ibo_l
-    u4_s = vw_s | fvg_s | lbo_s | ibo_s
-    side_u4 = np.where(u4_l & ~u4_s, 1, np.where(u4_s & ~u4_l, -1, 0))
-    side_vw = np.where(vw_l & ~vw_s, 1, np.where(vw_s & ~vw_l, -1, 0))
-
-    df["is_vw"] = (vw_l | vw_s).astype(float)
-    df["is_fvg"] = (fvg_l | fvg_s).astype(float)
-    df["is_lbo"] = (lbo_l | lbo_s).astype(float)
-    df["is_ibo"] = (ibo_l | ibo_s).astype(float)
-    return df, side_u4, side_vw
-
-
-def score_bundle_last_bar(bundle: dict, df_feat: pd.DataFrame, side_arr: np.ndarray):
-    s = int(side_arr[-1])
-    if s == 0 or len(df_feat) == 0:
-        return None
-    row = df_feat.iloc[[-1]].copy()
-    for col in bundle["dir_cols"]:
-        if col in row.columns:
-            row[f"dir_{col}"] = row[col].to_numpy() * s
-    X_raw = np.nan_to_num(row[bundle["all_cols"]].to_numpy(dtype=np.float32), 0.0)
-    X_sc = np.clip(bundle["scaler"].transform(X_raw), -4.0, 4.0)
-
-    if bundle["kind"] == "reg_q4":
-        p_mlp = sum(float(m.predict(X_sc)[0]) for m in bundle["mlps"]) / len(bundle["mlps"])
-        score = (
-            0.50 * p_mlp
-            + 0.20 * float(bundle["ridge"].predict(X_sc)[0])
-            + 0.15 * float(bundle["huber"].predict(X_sc)[0])
-            + 0.15 * float(bundle["hgb"].predict(X_sc)[0])
-        )
-    else:  # purged_meta (30m)
-        score = 0.45 * float(bundle["ridge"].predict(X_sc)[0]) + 0.55 * float(bundle["hgb"].predict(X_sc)[0])
-
-    sl_d = float(bundle["sl_mult"]) * float(df_feat["atr14"].iloc[-1])
-    close_px = float(df_feat["Close"].iloc[-1])
-    bar_ts = str(df_feat.index[-1])
-    passed = (score >= float(bundle["thresh"])) and (sl_d >= 0.0003 * close_px)
-    print(f"  [{bundle['tag']}] side={s:+d} score={score:+.4f} thresh={bundle['thresh']:+.4f} pass={passed} | Bar={bar_ts}")
-    if not passed:
-        return None
-    return (bundle["tag"], s, sl_d, bar_ts, bundle["tf"])
-
-
-# ---------------------------------------------------------------------------
-# OANDA v20 API Client
-# ---------------------------------------------------------------------------
 class OandaClient:
     def __init__(self, token: str):
-        self.s = requests.Session()
-        self.s.headers.update({"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        self.sess = requests.Session()
+        self.sess.headers.update({
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        })
 
-    def _req(self, method: str, url: str, timeout: int = 15, **kwargs):
-        last_err = None
-        for attempt in range(3):
-            try:
-                r = self.s.request(method, url, timeout=timeout, **kwargs)
-                r.raise_for_status()
-                return r
-            except Exception as e:
-                last_err = e
-                if attempt < 2:
-                    time.sleep(2)
-        raise last_err
+    def get_summary(self, aid: str) -> dict:
+        r = self.sess.get(f"{BASE_URL}/accounts/{aid}/summary", timeout=15)
+        r.raise_for_status()
+        return r.json()["account"]
 
-    def get_summary(self, account_id: str) -> dict:
-        return self._req("GET", f"{BASE_URL}/accounts/{account_id}/summary", timeout=10).json()["account"]
+    def get_open_trades(self, aid: str) -> list:
+        r = self.sess.get(f"{BASE_URL}/accounts/{aid}/openTrades", timeout=15)
+        r.raise_for_status()
+        return r.json().get("trades", [])
 
-    def get_open_trades(self, account_id: str):
-        return self._req("GET", f"{BASE_URL}/accounts/{account_id}/openTrades", timeout=10).json().get("trades", [])
-
-    def get_candles(self, instrument: str, granularity: str, count: int) -> pd.DataFrame:
-        r = self._req(
-            "GET",
-            f"{BASE_URL}/instruments/{instrument}/candles",
-            params={"granularity": granularity, "count": count, "price": "M"},
-            timeout=25,
-        )
-        rows = []
-        for c in r.json().get("candles", []):
-            if not c.get("complete", True):
-                continue
-            m = c["mid"]
-            rows.append((c["time"], float(m["o"]), float(m["h"]), float(m["l"]), float(m["c"]), int(c.get("volume", 0))))
-        df = pd.DataFrame(rows, columns=["Datetime", "Open", "High", "Low", "Close", "Volume"])
-        df["Datetime"] = pd.to_datetime(df["Datetime"], utc=True)
-        df = df.set_index("Datetime").sort_index()
-        df = df[~df.index.duplicated(keep="first")]
-        return df[df.index.day_of_week < 5]
-
-    def get_prices(self, account_id: str, instruments: str) -> dict:
-        r = self._req("GET", f"{BASE_URL}/accounts/{account_id}/pricing", params={"instruments": instruments}, timeout=10)
+    def get_prices(self, aid: str, instruments: list) -> dict:
+        r = self.sess.get(f"{BASE_URL}/accounts/{aid}/pricing", params={"instruments": ",".join(instruments)}, timeout=15)
+        r.raise_for_status()
         out = {}
         for p in r.json().get("prices", []):
             bid = float(p["bids"][0]["price"])
@@ -393,257 +123,421 @@ class OandaClient:
             out[p["instrument"]] = {"bid": bid, "ask": ask, "mid": 0.5 * (bid + ask), "spread": ask - bid}
         return out
 
-    def place_order(self, account_id: str, instrument: str, units: float, sl_price: float, tp_price: float, tag: str):
-        meta = INST_META[instrument]
-        px_prec, u_prec = meta["px_prec"], meta["units_prec"]
-        u_str = f"{units:.{u_prec}f}"
-        payload = {
-            "order": {
-                "type": "MARKET",
-                "instrument": instrument,
-                "units": u_str,
-                "timeInForce": "FOK",
-                "stopLossOnFill": {"price": f"{sl_price:.{px_prec}f}"},
-                "takeProfitOnFill": {"price": f"{tp_price:.{px_prec}f}"},
-                "clientExtensions": {"tag": tag},
-                "tradeClientExtensions": {"tag": tag},
-            }
+    def get_candles(self, inst: str, gran: str, count: int) -> pd.DataFrame:
+        r = self.sess.get(f"{BASE_URL}/instruments/{inst}/candles", params={"granularity": gran, "count": count, "price": "M"}, timeout=20)
+        r.raise_for_status()
+        rows = []
+        for c in r.json().get("candles", []):
+            if not c.get("complete", False):
+                continue
+            m = c["mid"]
+            rows.append((c["time"], float(m["o"]), float(m["h"]), float(m["l"]), float(m["c"]), int(c.get("volume", 1))))
+        df = pd.DataFrame(rows, columns=["Datetime", "Open", "High", "Low", "Close", "Volume"])
+        df["Datetime"] = pd.to_datetime(df["Datetime"], utc=True)
+        return df.set_index("Datetime").sort_index()
+
+    def place_order(self, aid: str, inst: str, units: float, sl_px: float, tp_px: float | None, tag: str) -> dict:
+        meta = INST_META[inst]
+        u_str = f"{units:.{meta['units_prec']}f}" if meta["units_prec"] > 0 else f"{int(round(units))}"
+        order = {
+            "type": "MARKET",
+            "instrument": inst,
+            "units": u_str,
+            "timeInForce": "FOK",
+            "positionFill": "DEFAULT",
+            "stopLossOnFill": {"price": f"{sl_px:.{meta['px_prec']}f}", "timeInForce": "GTC"},
+            "clientExtensions": {"tag": tag},
         }
-        return self._req("POST", f"{BASE_URL}/accounts/{account_id}/orders", json=payload, timeout=10).json()
+        if tp_px is not None:
+            order["takeProfitOnFill"] = {"price": f"{tp_px:.{meta['px_prec']}f}", "timeInForce": "GTC"}
+        r = self.sess.post(f"{BASE_URL}/accounts/{aid}/orders", json={"order": order}, timeout=15)
+        r.raise_for_status()
+        return r.json()
 
-    def move_sl(self, account_id: str, trade_id: str, instrument: str, new_sl: float):
-        px_prec = INST_META[instrument]["px_prec"]
-        payload = {"stopLoss": {"price": f"{new_sl:.{px_prec}f}", "timeInForce": "GTC"}}
-        self._req("PUT", f"{BASE_URL}/accounts/{account_id}/trades/{trade_id}/orders", json=payload, timeout=10)
+    def move_sl(self, aid: str, tid: str, inst: str, new_sl: float):
+        meta = INST_META[inst]
+        r = self.sess.put(
+            f"{BASE_URL}/accounts/{aid}/trades/{tid}/orders",
+            json={"stopLoss": {"price": f"{new_sl:.{meta['px_prec']}f}", "timeInForce": "GTC"}},
+            timeout=15,
+        )
+        r.raise_for_status()
 
-    def close_trade(self, account_id: str, trade_id: str):
-        self._req("PUT", f"{BASE_URL}/accounts/{account_id}/trades/{trade_id}/close", timeout=10)
-
-
-def _open_bundle(primary_name: str, alias_name: str):
-    p1 = os.path.join(MODELS_DIR, primary_name)
-    p2 = os.path.join(MODELS_DIR, alias_name)
-    with open(p1 if os.path.exists(p1) else p2, "rb") as f:
-        return pickle.load(f)
-
-
-def load_state():
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r") as f:
-            return json.load(f)
-    return {"last_bar": {}, "trades": {}}
-
-
-def save_state(st):
-    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(st, f, indent=2)
-    os.replace(tmp, STATE_FILE)
+    def close_trade(self, aid: str, tid: str):
+        r = self.sess.put(f"{BASE_URL}/accounts/{aid}/trades/{tid}/close", timeout=15)
+        r.raise_for_status()
 
 
 def quote_to_account_fx(quote_ccy: str, acct_ccy: str, prices: dict) -> float:
     if quote_ccy == acct_ccy:
         return 1.0
-    if acct_ccy == "GBP":
-        if quote_ccy == "USD":
-            return 1.0 / prices["GBP_USD"]["mid"]
-        if quote_ccy == "EUR":
-            return prices["EUR_GBP"]["mid"]
-    if acct_ccy == "USD":
-        if quote_ccy == "EUR":
-            return prices["EUR_USD"]["mid"] if "EUR_USD" in prices else (prices["EUR_GBP"]["mid"] * prices["GBP_USD"]["mid"])
-    return 1.0
+    if quote_ccy == "USD" and acct_ccy == "GBP":
+        return 1.0 / prices["GBP_USD"]["mid"]
+    if quote_ccy == "USD" and acct_ccy == "EUR":
+        return 1.0 / prices["EUR_USD"]["mid"]
+    raise ValueError(f"Unsupported FX pair {quote_ccy}->{acct_ccy}")
 
 
-def run_cycle(client: OandaClient, dry_run: bool, close_all_old: bool = False):
-    summaries = {k: client.get_summary(aid) for k, aid in ACCOUNTS.items()}
-    trades_by_acc = {k: client.get_open_trades(aid) for k, aid in ACCOUNTS.items()}
+def compute_htf_dir(df_h1: pd.DataFrame, rule: str, h_add: int) -> pd.Series:
+    htf = df_h1.resample(rule, label="left", closed="left").agg({"Close": "last"}).dropna()
+    # drop last bar if incomplete relative to H1
+    last_h1_end = df_h1.index[-1] + pd.Timedelta(hours=1)
+    htf = htf[(htf.index + pd.Timedelta(hours=h_add)) <= last_h1_end]
+    e50 = htf["Close"].ewm(span=50, adjust=False).mean()
+    e200 = htf["Close"].ewm(span=200, adjust=False).mean()
+    s = np.where((htf["Close"] > e50) & (e50 > e200), 1, np.where((htf["Close"] < e50) & (e50 < e200), -1, 0))
+    return pd.Series(s, index=htf.index + pd.Timedelta(hours=h_add))
 
-    if close_all_old:
-        for k, aid in ACCOUNTS.items():
-            for tr in trades_by_acc[k]:
-                print(f"  [RESET-CLEANUP] Closing existing open trade {tr['id']} ({tr['instrument']}) on {k}")
-                if not dry_run:
-                    client.close_trade(aid, tr["id"])
-        if not dry_run:
-            trades_by_acc = {k: client.get_open_trades(aid) for k, aid in ACCOUNTS.items()}
 
-    prices = client.get_prices(
-        ACCOUNTS["T1_PORTFOLIO"],
-        "NAS100_USD,SPX500_USD,US30_USD,XAU_USD,DE30_EUR,GBP_USD,EUR_GBP",
-    )
+def add_common_ind(df: pd.DataFrame) -> pd.DataFrame:
+    tr = pd.concat([
+        df["High"] - df["Low"],
+        (df["High"] - df["Close"].shift(1)).abs(),
+        (df["Low"] - df["Close"].shift(1)).abs(),
+    ], axis=1).max(axis=1)
+    df["atr14"] = tr.rolling(14).mean()
+    loc = df.index.tz_convert(NY_TZ)
+    df["ny_hr"] = loc.hour + loc.minute / 60.0
+    rday_dt = (loc + pd.Timedelta(hours=7)).normalize()
+    df["rday"] = rday_dt.date
+    return df
 
+
+def eval_all_signals(client: OandaClient) -> list:
+    sigs = []
+    # Fetch H1 for all 4 instruments (for HTF D1/H4 trends + 1H engines)
+    h1_data = {
+        "XAU_USD":    client.get_candles("XAU_USD", "H1", 5000),
+        "NAS100_USD": client.get_candles("NAS100_USD", "H1", 5000),
+        "SPX500_USD": client.get_candles("SPX500_USD", "H1", 5000),
+        "XAG_USD":    client.get_candles("XAG_USD", "H1", 3000),
+    }
+
+    htf_trends = {}
+    for sym, h1_df in h1_data.items():
+        htf_trends[(sym, "D1")] = compute_htf_dir(h1_df, "1D", 24)
+        htf_trends[(sym, "H4")] = compute_htf_dir(h1_df, "4h", 4)
+
+    def get_trend(sym, tag, idx):
+        return htf_trends[(sym, tag)].reindex(idx, method="ffill").fillna(0).to_numpy()
+
+    # 1. XAU H1 Engines (XAU_1H_SWEEP, XAU_1H_PDH, XAU_1H_VWAP)
+    dx1 = add_common_ind(h1_data["XAU_USD"].copy())
+    dx1["dh24"] = dx1["High"].shift(1).rolling(24).max()
+    dx1["dl24"] = dx1["Low"].shift(1).rolling(24).min()
+    d = dx1["Close"].diff()
+    dx1["rsi3"] = 100.0 - 100.0 / (1.0 + d.clip(lower=0).rolling(3).mean() / ((-d.clip(upper=0)).rolling(3).mean() + 1e-9))
+    day_hi = dx1.groupby("rday")["High"].max().shift(1)
+    day_lo = dx1.groupby("rday")["Low"].min().shift(1)
+    dx1["pdh"] = dx1["rday"].map(day_hi)
+    dx1["pdl"] = dx1["rday"].map(day_lo)
+    tp = (dx1["High"] + dx1["Low"] + dx1["Close"]) / 3.0
+    vol = dx1["Volume"].clip(lower=1.0)
+    dx1["vwap"] = (tp * vol).groupby(dx1["rday"]).cumsum() / vol.groupby(dx1["rday"]).cumsum()
+    dx1["h4_d"] = get_trend("XAU_USD", "H4", dx1.index)
+    dx1["d1_d"] = get_trend("XAU_USD", "D1", dx1.index)
+    dx1 = dx1.dropna()
+
+    if len(dx1) >= 3:
+        r, p = dx1.iloc[-1], dx1.iloc[-2]
+        hr = float(r["ny_hr"])
+        ts1 = str(dx1.index[-1])
+        atr1 = float(r["atr14"])
+        if 8.0 <= hr <= 13.0:
+            if r["h4_d"] == 1 and r["Low"] < r["dl24"] and r["Close"] > r["dl24"] and r["Close"] > r["Open"]:
+                sigs.append(("XAU_1H_SWEEP", 1, atr1, ts1, 60))
+            elif r["h4_d"] == -1 and r["High"] > r["dh24"] and r["Close"] < r["dh24"] and r["Close"] < r["Open"]:
+                sigs.append(("XAU_1H_SWEEP", -1, atr1, ts1, 60))
+        if 7.0 <= hr <= 12.0:
+            if r["d1_d"] == 1 and r["Close"] > r["pdh"] and p["Close"] <= p["pdh"]:
+                sigs.append(("XAU_1H_PDH", 1, atr1, ts1, 60))
+            elif r["d1_d"] == -1 and r["Close"] < r["pdl"] and p["Close"] >= p["pdl"]:
+                sigs.append(("XAU_1H_PDH", -1, atr1, ts1, 60))
+            if r["d1_d"] == 1 and r["Close"] > r["vwap"] and p["rsi3"] < 20.0 and r["Close"] > r["Open"]:
+                sigs.append(("XAU_1H_VWAP", 1, atr1, ts1, 60))
+            elif r["d1_d"] == -1 and r["Close"] < r["vwap"] and p["rsi3"] > 80.0 and r["Close"] < r["Open"]:
+                sigs.append(("XAU_1H_VWAP", -1, atr1, ts1, 60))
+
+    # 2. XAG H1 Engine (XAG_1H_ED24)
+    dxg = add_common_ind(h1_data["XAG_USD"].copy())
+    dxg["dh24"] = dxg["High"].shift(1).rolling(24).max()
+    dxg["dl24"] = dxg["Low"].shift(1).rolling(24).min()
+    dxg["er12"] = (dxg["Close"] - dxg["Close"].shift(12)).abs() / (dxg["Close"].diff().abs().rolling(12).sum() + 1e-9)
+    dxg["h4_d"] = get_trend("XAG_USD", "H4", dxg.index)
+    dxg = dxg.dropna()
+    if len(dxg) >= 3:
+        r, p = dxg.iloc[-1], dxg.iloc[-2]
+        hr = float(r["ny_hr"])
+        if any(abs(hr - x) < 0.05 for x in (23.0, 1.0, 7.0)) and r["er12"] >= 0.22:
+            if r["h4_d"] == 1 and r["Close"] > r["dh24"] and p["Close"] <= p["dh24"]:
+                sigs.append(("XAG_1H_ED24", 1, float(r["atr14"]), str(dxg.index[-1]), 60))
+            elif r["h4_d"] == -1 and r["Close"] < r["dl24"] and p["Close"] >= p["dl24"]:
+                sigs.append(("XAG_1H_ED24", -1, float(r["atr14"]), str(dxg.index[-1]), 60))
+
+    # 3. XAU M30 (XAU_30M_PRE & XAU_30M_D72)
+    dx30 = add_common_ind(client.get_candles("XAU_USD", "M30", 300))
+    dx30["dh12"] = dx30["High"].shift(1).rolling(12).max()
+    dx30["dl12"] = dx30["Low"].shift(1).rolling(12).min()
+    dx30["dh72"] = dx30["High"].shift(1).rolling(72).max()
+    dx30["dl72"] = dx30["Low"].shift(1).rolling(72).min()
+    dx30["er12"] = (dx30["Close"] - dx30["Close"].shift(12)).abs() / (dx30["Close"].diff().abs().rolling(12).sum() + 1e-9)
+    dx30["h4_d"] = get_trend("XAU_USD", "H4", dx30.index)
+    dx30["d1_d"] = get_trend("XAU_USD", "D1", dx30.index)
+    dx30 = dx30.dropna()
+    if len(dx30) >= 3:
+        r, p = dx30.iloc[-1], dx30.iloc[-2]
+        hr = float(r["ny_hr"]); ts30 = str(dx30.index[-1]); atr30 = float(r["atr14"])
+        if any(abs(hr - x) < 0.05 for x in (23.0, 1.0, 7.0)) and r["er12"] >= 0.25:
+            if r["h4_d"] == 1 and r["Close"] > r["dh12"]:
+                sigs.append(("XAU_30M_PRE", 1, atr30, ts30, 30))
+            elif r["h4_d"] == -1 and r["Close"] < r["dl12"]:
+                sigs.append(("XAU_30M_PRE", -1, atr30, ts30, 30))
+        if not (16.75 <= hr <= 17.25):
+            if r["d1_d"] == 1 and r["Close"] > r["dh72"] and p["Close"] <= p["dh72"]:
+                sigs.append(("XAU_30M_D72", 1, atr30, ts30, 30))
+            elif r["d1_d"] == -1 and r["Close"] < r["dl72"] and p["Close"] >= p["dl72"]:
+                sigs.append(("XAU_30M_D72", -1, atr30, ts30, 30))
+
+    # 4. XAU M15 (XAU_15M_LON) & M5 (XAU_5M_COMEX)
+    dx15 = add_common_ind(client.get_candles("XAU_USD", "M15", 250))
+    dx15["dh96"] = dx15["High"].shift(1).rolling(96).max()
+    dx15["dl96"] = dx15["Low"].shift(1).rolling(96).min()
+    dx15["er24"] = (dx15["Close"] - dx15["Close"].shift(24)).abs() / (dx15["Close"].diff().abs().rolling(24).sum() + 1e-9)
+    dx15["d1_d"] = get_trend("XAU_USD", "D1", dx15.index)
+    dx15 = dx15.dropna()
+    if len(dx15) >= 3:
+        r, p = dx15.iloc[-1], dx15.iloc[-2]
+        if 2.0 <= float(r["ny_hr"]) <= 5.0 and r["er24"] >= 0.22:
+            if r["d1_d"] == 1 and r["Close"] > r["dh96"] and p["Close"] <= p["dh96"]:
+                sigs.append(("XAU_15M_LON", 1, float(r["atr14"]), str(dx15.index[-1]), 15))
+            elif r["d1_d"] == -1 and r["Close"] < r["dl96"] and p["Close"] >= p["dl96"]:
+                sigs.append(("XAU_15M_LON", -1, float(r["atr14"]), str(dx15.index[-1]), 15))
+
+    dx5 = add_common_ind(client.get_candles("XAU_USD", "M5", 500))
+    dx5["dh288"] = dx5["High"].shift(1).rolling(288).max()
+    dx5["dl288"] = dx5["Low"].shift(1).rolling(288).min()
+    dx5["er72"] = (dx5["Close"] - dx5["Close"].shift(72)).abs() / (dx5["Close"].diff().abs().rolling(72).sum() + 1e-9)
+    dx5["d1_d"] = get_trend("XAU_USD", "D1", dx5.index)
+    dx5 = dx5.dropna()
+    if len(dx5) >= 3:
+        r, p = dx5.iloc[-1], dx5.iloc[-2]
+        if 7.0 <= float(r["ny_hr"]) <= 11.5 and r["er72"] >= 0.22:
+            if r["d1_d"] == 1 and r["Close"] > r["dh288"] and p["Close"] <= p["dh288"]:
+                sigs.append(("XAU_5M_COMEX", 1, float(r["atr14"]), str(dx5.index[-1]), 5))
+            elif r["d1_d"] == -1 and r["Close"] < r["dl288"] and p["Close"] >= p["dl288"]:
+                sigs.append(("XAU_5M_COMEX", -1, float(r["atr14"]), str(dx5.index[-1]), 5))
+
+    # 5. NAS100 & SPX500 Intraday NY Engines
+    dn30 = add_common_ind(client.get_candles("NAS100_USD", "M30", 150))
+    dn30["dh8"] = dn30["High"].shift(1).rolling(8).max()
+    dn30["dl8"] = dn30["Low"].shift(1).rolling(8).min()
+    dn30["er20"] = (dn30["Close"] - dn30["Close"].shift(20)).abs() / (dn30["Close"].diff().abs().rolling(20).sum() + 1e-9)
+    dn30["h4_d"] = get_trend("NAS100_USD", "H4", dn30.index)
+    dn30 = dn30.dropna()
+    if len(dn30) >= 3:
+        r, p = dn30.iloc[-1], dn30.iloc[-2]
+        hr = float(r["ny_hr"])
+        if ((9.5 <= hr <= 11.75) or (13.5 <= hr <= 15.75)) and r["er20"] >= 0.20:
+            if r["h4_d"] == 1 and r["Close"] > r["dh8"] and p["Close"] <= p["dh8"]:
+                sigs.append(("NAS_30M_ED8", 1, float(r["atr14"]), str(dn30.index[-1]), 30))
+            elif r["h4_d"] == -1 and r["Close"] < r["dl8"] and p["Close"] >= p["dl8"]:
+                sigs.append(("NAS_30M_ED8", -1, float(r["atr14"]), str(dn30.index[-1]), 30))
+
+    dn15 = add_common_ind(client.get_candles("NAS100_USD", "M15", 300))
+    dn15["dh144"] = dn15["High"].shift(1).rolling(144).max()
+    dn15["dl144"] = dn15["Low"].shift(1).rolling(144).min()
+    dn15["d1_d"] = get_trend("NAS100_USD", "D1", dn15.index)
+    dn15 = dn15.dropna()
+    if len(dn15) >= 3:
+        r, p = dn15.iloc[-1], dn15.iloc[-2]
+        if 9.5 <= float(r["ny_hr"]) <= 11.75:
+            if r["d1_d"] == 1 and r["Close"] > r["dh144"] and p["Close"] <= p["dh144"]:
+                sigs.append(("NAS_15M_D144", 1, float(r["atr14"]), str(dn15.index[-1]), 15))
+            elif r["d1_d"] == -1 and r["Close"] < r["dl144"] and p["Close"] >= p["dl144"]:
+                sigs.append(("NAS_15M_D144", -1, float(r["atr14"]), str(dn15.index[-1]), 15))
+
+    dn5 = add_common_ind(client.get_candles("NAS100_USD", "M5", 300))
+    dn5["dh144"] = dn5["High"].shift(1).rolling(144).max()
+    dn5["dl144"] = dn5["Low"].shift(1).rolling(144).min()
+    dn5["er48"] = (dn5["Close"] - dn5["Close"].shift(48)).abs() / (dn5["Close"].diff().abs().rolling(48).sum() + 1e-9)
+    dn5["h4_d"] = get_trend("NAS100_USD", "H4", dn5.index)
+    dn5 = dn5.dropna()
+    if len(dn5) >= 3:
+        r, p = dn5.iloc[-1], dn5.iloc[-2]
+        if 9.5 <= float(r["ny_hr"]) <= 15.75 and r["er48"] >= 0.20:
+            if r["h4_d"] == 1 and r["Close"] > r["dh144"] and p["Close"] <= p["dh144"]:
+                sigs.append(("NAS_5M_ED144", 1, float(r["atr14"]), str(dn5.index[-1]), 5))
+            elif r["h4_d"] == -1 and r["Close"] < r["dl144"] and p["Close"] >= p["dl144"]:
+                sigs.append(("NAS_5M_ED144", -1, float(r["atr14"]), str(dn5.index[-1]), 5))
+
+    ds15 = add_common_ind(client.get_candles("SPX500_USD", "M15", 250))
+    ds15["dh96"] = ds15["High"].shift(1).rolling(96).max()
+    ds15["dl96"] = ds15["Low"].shift(1).rolling(96).min()
+    ds15["d1_d"] = get_trend("SPX500_USD", "D1", ds15.index)
+    ds15 = ds15.dropna()
+    if len(ds15) >= 3:
+        r, p = ds15.iloc[-1], ds15.iloc[-2]
+        if 9.5 <= float(r["ny_hr"]) <= 11.75:
+            if r["d1_d"] == 1 and r["Close"] > r["dh96"] and p["Close"] <= p["dh96"]:
+                sigs.append(("SPX_15M_D24", 1, float(r["atr14"]), str(ds15.index[-1]), 15))
+            elif r["d1_d"] == -1 and r["Close"] < r["dl96"] and p["Close"] >= p["dl96"]:
+                sigs.append(("SPX_15M_D24", -1, float(r["atr14"]), str(ds15.index[-1]), 15))
+
+    return sigs
+
+
+def load_state() -> dict:
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {"trades": {}, "last_bar": {}}
+
+
+def save_state(st: dict):
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=2)
+
+
+def run_cycle(client: OandaClient, dry_run: bool = False):
+    accounts = _load_accounts()
+    state = load_state()
     now_utc = pd.Timestamp.now(tz="UTC")
     now_ny = now_utc.tz_convert(NY_TZ)
     ny_hr = now_ny.hour + now_ny.minute / 60.0
-    is_intraday_flat_window = (ny_hr >= 16.75) or (ny_hr < 9.0)
 
-    bal_str = " | ".join([f"{k}: {summaries[k]['currency']} {float(summaries[k]['balance']):,.2f} ({len(trades_by_acc[k])} open)" for k in ACCOUNTS])
-    print(f"[{now_utc.strftime('%Y-%m-%d %H:%M UTC')} | NY {now_ny.strftime('%H:%M ET')}] {bal_str}")
-    print(
-        f"  Mid/Spread -> NAS100: {prices['NAS100_USD']['mid']:.1f} (sp={prices['NAS100_USD']['spread']:.2f}) | "
-        f"XAU: ${prices['XAU_USD']['mid']:.2f} (sp={prices['XAU_USD']['spread']:.2f}) | "
-        f"DE30: {prices['DE30_EUR']['mid']:.1f} (sp={prices['DE30_EUR']['spread']:.2f}) | "
-        f"GBP/USD: {prices['GBP_USD']['mid']:.4f}"
-    )
+    ref_aid = next(iter(accounts.values()))
+    prices = client.get_prices(ref_aid, ["XAU_USD", "NAS100_USD", "SPX500_USD", "XAG_USD", "GBP_USD", "EUR_USD"])
+    print(f"[{now_ny.strftime('%Y-%m-%d %H:%M ET')}] XAU={prices['XAU_USD']['mid']:.2f} NAS={prices['NAS100_USD']['mid']:.1f} SPX={prices['SPX500_USD']['mid']:.1f} XAG={prices['XAG_USD']['mid']:.4f}", flush=True)
 
-    state = load_state()
-    open_ids = {tr["id"] for lst in trades_by_acc.values() for tr in lst}
-    state["trades"] = {tid: meta for tid, meta in state.get("trades", {}).items() if tid in open_ids}
+    summaries = {}
+    trades_by_acc = {}
+    for acc_key, aid in accounts.items():
+        summaries[acc_key] = client.get_summary(aid)
+        open_tr = client.get_open_trades(aid)
+        trades_by_acc[acc_key] = open_tr
+        bal = float(summaries[acc_key]["balance"])
+        ccy = summaries[acc_key]["currency"]
+        prof = ACCOUNT_PROFILES[acc_key]["name"]
+        print(f"  Account {acc_key} ({prof}) | Bal={ccy} {bal:,.2f} | Open={len(open_tr)}", flush=True)
 
-    # 1. Manage ALL Open Trades (Flat 16:45 ET, Breakeven @ +1.0R -> +0.05R, MaxHold)
-    for acc_key, aid in ACCOUNTS.items():
-        for tr in trades_by_acc[acc_key]:
-            tag = tr.get("clientExtensions", {}).get("tag", "")
-            spec = ENG_SPECS.get(tag)
+        # Manage open trades (EOD Flat, MaxHold, BE, Trailing Stop)
+        for tr in open_tr:
+            tid = tr["id"]
             inst = tr["instrument"]
-            entry = float(tr["price"])
+            tag = tr.get("clientExtensions", {}).get("tag", "UNKNOWN")
+            spec = ENGINES.get(tag)
             side = 1 if float(tr["currentUnits"]) > 0 else -1
-            meta = state["trades"].get(tr["id"])
+            entry = float(tr["price"])
+            cur_sl = float(tr["stopLossOrder"]["price"]) if "stopLossOrder" in tr else (entry - side * 0.01 * entry)
+            meta = state["trades"].get(tid)
             if not meta:
-                sl_order_px = float(tr.get("stopLossOrder", {}).get("price", entry - side * 1.0))
-                is_be_already = (side == 1 and sl_order_px >= entry) or (side == -1 and sl_order_px <= entry)
-                sl_d_est = abs(entry - sl_order_px) if not is_be_already else max(1e-6, 0.01 * entry)
+                sl_d = abs(entry - cur_sl)
+                atr_est = sl_d / spec["sl_m"] if spec else sl_d / 3.0
                 meta = {
-                    "sl_dist": sl_d_est,
-                    "max_hours": spec["max_hours"] if spec else 48.0,
-                    "be_moved": is_be_already,
-                    "flat_et": spec["flat_et"] if spec else False,
+                    "sl_dist": sl_d,
+                    "atr": atr_est,
+                    "best_px": entry,
+                    "max_h": spec["max_h"] if spec else 48.0,
+                    "trail_m": spec["trail_m"] if spec else 0.0,
+                    "be": spec["be"] if spec else False,
+                    "be_done": False,
+                    "flat_ny": spec["flat_ny"] if spec else None,
                 }
-                state["trades"][tr["id"]] = meta
+                state["trades"][tid] = meta
 
             px = prices[inst]["bid"] if side == 1 else prices[inst]["ask"]
             sl_d = meta["sl_dist"]
             r_now = ((px - entry) / sl_d) if side == 1 else ((entry - px) / sl_d)
-            age_hrs = (now_utc - pd.Timestamp(tr["openTime"])).total_seconds() / 3600.0
+            age_h = (now_utc - pd.Timestamp(tr["openTime"])).total_seconds() / 3600.0
+            meta["best_px"] = max(meta["best_px"], px) if side == 1 else min(meta["best_px"], px)
 
-            if meta.get("flat_et") and is_intraday_flat_window:
-                print(f"  -> [{acc_key}] Flat 16:45 ET triggered for {tag} ({tr['id']}), closing trade.")
+            if meta["flat_ny"] is not None and ny_hr >= meta["flat_ny"] and ny_hr < 17.25:
+                print(f"    -> [{acc_key}] EOD Flat ({meta['flat_ny']:.2f} ET) closing {tag} ({tid})", flush=True)
                 if not dry_run:
-                    try:
-                        client.close_trade(aid, tr["id"])
-                    except Exception as e:
-                        print(f"  [WARN] close_trade failed ({tag}): {e}")
-            elif age_hrs >= meta["max_hours"]:
-                print(f"  -> [{acc_key}] MaxHold reached for {tag} ({tr['id']}), closing trade.")
+                    client.close_trade(aid, tid)
+            elif age_h >= meta["max_h"]:
+                print(f"    -> [{acc_key}] MaxHold ({meta['max_h']}h) closing {tag} ({tid})", flush=True)
                 if not dry_run:
-                    try:
-                        client.close_trade(aid, tr["id"])
-                    except Exception as e:
-                        print(f"  [WARN] close_trade failed ({tag}): {e}")
-            elif not meta.get("be_moved") and r_now >= 1.0:
-                new_sl = entry + 0.05 * sl_d if side == 1 else entry - 0.05 * sl_d
-                print(f"  -> [{acc_key}] Moving {tag} ({tr['id']}) SL to Breakeven (+0.05R = {new_sl:.2f})")
-                if not dry_run:
-                    try:
-                        client.move_sl(aid, tr["id"], inst, new_sl)
-                        meta["be_moved"] = True
-                    except Exception as e:
-                        print(f"  [WARN] move_sl failed ({tag}): {e}")
+                    client.close_trade(aid, tid)
+            elif meta["trail_m"] > 0.0:
+                best_ex = (meta["best_px"] - entry) if side == 1 else (entry - meta["best_px"])
+                if best_ex >= 1.5 * sl_d:
+                    cand_sl = meta["best_px"] - side * meta["trail_m"] * meta["atr"]
+                    if (side == 1 and cand_sl > cur_sl + 1e-5) or (side == -1 and cand_sl < cur_sl - 1e-5):
+                        print(f"    -> [{acc_key}] Trail SL {tag} ({tid}): {cur_sl:.3f} -> {cand_sl:.3f}", flush=True)
+                        if not dry_run:
+                            client.move_sl(aid, tid, inst, cand_sl)
+            elif meta["be"] and (not meta["be_done"]) and r_now >= 1.0:
+                new_sl = entry + side * 0.05 * sl_d
+                if (side == 1 and new_sl > cur_sl) or (side == -1 and new_sl < cur_sl):
+                    print(f"    -> [{acc_key}] BE (+0.05R) {tag} ({tid}): {cur_sl:.3f} -> {new_sl:.3f}", flush=True)
+                    if not dry_run:
+                        client.move_sl(aid, tid, inst, new_sl)
+                        meta["be_done"] = True
 
-    # 2. Fetch Completed Candles & Evaluate Verified Signals
-    raw_de_h1 = client.get_candles("DE30_EUR", "H1", 1500)
-    raw_xau_h1 = client.get_candles("XAU_USD", "H1", 2500)
-    raw_nas_h1 = client.get_candles("NAS100_USD", "H1", 1500)
+    sigs = eval_all_signals(client)
+    print(f"  Evaluated signals on closed bars: {len(sigs)} active", flush=True)
 
-    sigs = eval_htf_signals(raw_de_h1, raw_xau_h1)
-
-    # Intraday NY engines only need to evaluate during active NY hours (09:30 - 15:45 ET; <=16.25 allows cron jitter on 16:00 bar close)
-    if 9.5 <= ny_hr <= 16.25:
-        raw_nas_m5 = client.get_candles("NAS100_USD", "M5", 5000)
-        raw_spx_m5 = client.get_candles("SPX500_USD", "M5", 5000)
-        raw_us30_m5 = client.get_candles("US30_USD", "M5", 5000)
-        raw_xau_m5 = client.get_candles("XAU_USD", "M5", 5000)
-        nas_sp = float(prices["NAS100_USD"]["spread"])
-
-        # 15m Dataset -> NAS15M_U4_Q4 & NAS15M_VWAP_BASE
-        df15, side15_u4, side15_vw = build_nas_intraday_features(
-            raw_nas_m5, raw_spx_m5, raw_us30_m5, raw_xau_m5, raw_nas_h1, "15min", nas_sp
-        )
-        b15 = _open_bundle("verified_nas15m_u4_regq4.pkl", "b15.pkl")
-        s15 = score_bundle_last_bar(b15, df15, side15_u4)
-        if s15:
-            sigs.append(s15)
-
-        if int(side15_vw[-1]) != 0:
-            sl_vw = 2.0 * float(df15["atr14"].iloc[-1])
-            if sl_vw >= 0.0003 * float(df15["Close"].iloc[-1]):
-                sigs.append(("NAS15M_VWAP_BASE", int(side15_vw[-1]), sl_vw, str(df15.index[-1]), "15min"))
-
-        # 10m Dataset -> NAS10M_U4_Q4
-        df10, side10_u4, _ = build_nas_intraday_features(
-            raw_nas_m5, raw_spx_m5, raw_us30_m5, raw_xau_m5, raw_nas_h1, "10min", nas_sp
-        )
-        b10 = _open_bundle("verified_nas10m_u4_regq4.pkl", "b10.pkl")
-        s10 = score_bundle_last_bar(b10, df10, side10_u4)
-        if s10:
-            sigs.append(s10)
-
-        # 30m Dataset -> NAS30M_U4_PURG
-        df30, side30_u4, _ = build_nas_intraday_features(
-            raw_nas_m5, raw_spx_m5, raw_us30_m5, raw_xau_m5, raw_nas_h1, "30min", nas_sp
-        )
-        b30 = _open_bundle("verified_nas30m_u4_purged.pkl", "b30.pkl")
-        s30 = score_bundle_last_bar(b30, df30, side30_u4)
-        if s30:
-            sigs.append(s30)
-    else:
-        print(f"  NY Intraday Playbooks idle outside 09:30-16:00 ET (now {now_ny.strftime('%H:%M ET')}).")
-
-    # 3. Execute Signals With Strict Zero-Hedge & Exact Account-Currency Sizing
-    if not sigs:
-        print("  No new verified engine signals on latest closed bars.")
-    for tag, side, sl_d, bar_ts, tf_lbl in sigs:
-        if state["last_bar"].get(tag) == bar_ts:
-            continue
-        # Only enter if the bar closed recently (prevents stale signal entry hours later)
+    for tag, side, atr_val, bar_ts, tf_min in sigs:
+        spec = ENGINES[tag]
+        inst = spec["inst"]
         bar_dt = pd.Timestamp(bar_ts)
-        tf_min = 240 if tf_lbl == "4h" else (480 if tf_lbl == "8h" else int(tf_lbl.replace("min", "")))
         close_dt = bar_dt + pd.Timedelta(minutes=tf_min)
-        if (now_utc - close_dt).total_seconds() > max(600, tf_min * 60):
+        age_sec = (now_utc - close_dt).total_seconds()
+        if age_sec > max(900, tf_min * 60):
             continue
 
-        spec = ENG_SPECS[tag]
-        acc_key, inst = spec["acc"], spec["inst"]
-        aid = ACCOUNTS[acc_key]
-        if any(tr["instrument"] == inst for tr in trades_by_acc[acc_key]):
-            print(f"  SKIP [{acc_key}:{tag}] zero-hedge rule: open position already exists on {inst}")
-            state["last_bar"][tag] = bar_ts
+        sl_d = spec["sl_m"] * atr_val
+        if sl_d <= 0 or sl_d < 0.0003 * prices[inst]["mid"]:
             continue
 
-        acct_ccy = summaries[acc_key]["currency"]
-        bal = float(summaries[acc_key]["balance"])
-        meta = INST_META[inst]
-        fx_mult = quote_to_account_fx(meta["quote"], acct_ccy, prices)
-        sl_d_acct = sl_d * fx_mult
-        risk_acct = bal * spec["risk"]
-        units_abs = max(meta["min_units"], round(risk_acct / sl_d_acct, meta["units_prec"]))
-        units = units_abs * side
+        for acc_key, aid in accounts.items():
+            prof = ACCOUNT_PROFILES[acc_key]
+            if tag not in prof["engines"]:
+                continue
+            dedup_key = f"{acc_key}:{tag}"
+            if state["last_bar"].get(dedup_key) == bar_ts:
+                continue
 
-        px = prices[inst]["ask"] if side == 1 else prices[inst]["bid"]
-        sl_px = px - side * sl_d
-        tp_px = px + side * spec["tp_mult"] * sl_d
+            # Strict Per-Account Per-Symbol Zero-Hedge + Cap Check
+            open_inst = [tr for tr in trades_by_acc[acc_key] if tr["instrument"] == inst]
+            opp = any((1 if float(tr["currentUnits"]) > 0 else -1) != side for tr in open_inst)
+            if opp:
+                print(f"  SKIP [{acc_key}:{tag}] ZERO-HEDGE block on {inst}", flush=True)
+                state["last_bar"][dedup_key] = bar_ts
+                continue
+            if len(open_inst) >= prof["caps"].get(inst, 3):
+                print(f"  SKIP [{acc_key}:{tag}] Cap ({prof['caps'][inst]}) reached on {inst}", flush=True)
+                state["last_bar"][dedup_key] = bar_ts
+                continue
 
-        print(
-            f"  SIGNAL [{acc_key}:{tag}] {inst} {'BUY' if side==1 else 'SELL'} {units_abs:.{meta['units_prec']}f} units "
-            f"@ ~{px:.{meta['px_prec']}f} | SL={sl_px:.{meta['px_prec']}f} | TP={tp_px:.{meta['px_prec']}f} | Risk={acct_ccy} {risk_acct:.2f}"
-        )
-        if not dry_run:
-            try:
-                res = client.place_order(aid, inst, units, sl_px, tp_px, tag)
-                tid = res.get("orderFillTransaction", {}).get("tradeOpened", {}).get("tradeID")
-                if tid:
-                    state["trades"][tid] = {
-                        "sl_dist": sl_d,
-                        "max_hours": spec["max_hours"],
-                        "be_moved": False,
-                        "flat_et": spec["flat_et"],
-                    }
-                    trades_by_acc[acc_key].append({"id": tid, "instrument": inst, "currentUnits": str(units)})
-                state["last_bar"][tag] = bar_ts
-            except Exception as e:
-                print(f"  [WARN] place_order failed ({tag}): {e}")
+            acct_ccy = summaries[acc_key]["currency"]
+            bal = float(summaries[acc_key]["balance"])
+            meta = INST_META[inst]
+            fx_mult = quote_to_account_fx(meta["quote"], acct_ccy, prices)
+            units_abs = max(meta["min_units"], round((bal * prof["risk"]) / (sl_d * fx_mult), meta["units_prec"]))
+            units = units_abs * side
+            px = prices[inst]["ask"] if side == 1 else prices[inst]["bid"]
+            sl_px = px - side * sl_d
+            tp_px = (px + side * spec["tp_r"] * sl_d) if spec["tp_r"] > 0 else None
+
+            tp_str = f"{tp_px:.{meta['px_prec']}f}" if tp_px is not None else "TRAIL"
+            print(f"  SIGNAL [{acc_key}:{tag}] {inst} {'BUY' if side==1 else 'SELL'} {units_abs} @ ~{px:.{meta['px_prec']}f} | SL={sl_px:.{meta['px_prec']}f} | TP={tp_str}", flush=True)
+            if not dry_run:
+                try:
+                    res = client.place_order(aid, inst, units, sl_px, tp_px, tag)
+                    tid = res.get("orderFillTransaction", {}).get("tradeOpened", {}).get("tradeID")
+                    if tid:
+                        state["trades"][tid] = {
+                            "sl_dist": sl_d, "atr": atr_val, "best_px": px,
+                            "max_h": spec["max_h"], "trail_m": spec["trail_m"],
+                            "be": spec["be"], "be_done": False, "flat_ny": spec["flat_ny"],
+                        }
+                        trades_by_acc[acc_key].append({"id": tid, "instrument": inst, "currentUnits": str(units)})
+                    state["last_bar"][dedup_key] = bar_ts
+                except Exception as e:
+                    print(f"  [WARN] place_order failed ({acc_key}:{tag}): {e}", flush=True)
 
     if not dry_run:
         save_state(state)
@@ -651,26 +545,22 @@ def run_cycle(client: OandaClient, dry_run: bool, close_all_old: bool = False):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--once", action="store_true", help="Run one check and exit")
-    p.add_argument("--dry-run", action="store_true", help="Do not send live orders")
-    p.add_argument("--close-old", action="store_true", help="Close all existing open trades before running")
+    p.add_argument("--once", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
 
     token = os.environ.get("OANDA_API_KEY", "").strip()
     if not token:
-        raise RuntimeError("Set OANDA_API_KEY environment variable first.")
+        raise RuntimeError("Set OANDA_API_KEY")
     client = OandaClient(token)
-
     if args.once:
-        run_cycle(client, args.dry_run, close_all_old=args.close_old)
+        run_cycle(client, dry_run=args.dry_run)
         return
-
-    print("Starting Verified Zero-Hedge OANDA Demo Auto-Trader...")
     while True:
         try:
-            run_cycle(client, args.dry_run)
+            run_cycle(client, dry_run=args.dry_run)
         except Exception as e:
-            print(f"Cycle error: {e}")
+            print(f"Cycle error: {e}", flush=True)
         time.sleep(300)
 
 
