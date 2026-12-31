@@ -38,9 +38,24 @@ jobs:
           restore-keys: |
             tile-state-
 
+      - name: Restore Port G 777 state cache
+        uses: actions/cache@v4
+        with:
+          path: src/results/port_g_777_state.json
+          key: port-g-777-state-${{ github.run_id }}
+          restore-keys: |
+            port-g-777-state-
+
       - name: Run tile task
         env:
           OANDA_API_KEY: ${{ secrets.OANDA_API_KEY }}
           OANDA_ACCOUNTS_JSON: ${{ secrets.OANDA_ACCOUNTS_JSON }}
         run: |
           PYTHONPATH="src" python src/tile_worker.py --once
+
+      - name: Run Port G 777 task
+        env:
+          OANDA_777_API_KEY: ${{ secrets.OANDA_777_API_KEY }}
+          OANDA_777_ACCOUNT_ID: "101-004-39173136-018"
+        run: |
+          PYTHONPATH="src" python src/port_g_worker.py --once
