@@ -46,6 +46,14 @@ jobs:
           restore-keys: |
             port-g-777-state-
 
+      - name: Restore Port G 888 state cache
+        uses: actions/cache@v4
+        with:
+          path: src/results/port_g_888_state.json
+          key: port-g-888-state-${{ github.run_id }}
+          restore-keys: |
+            port-g-888-state-
+
       - name: Run tile task
         env:
           OANDA_API_KEY: ${{ secrets.OANDA_API_KEY }}
@@ -58,4 +66,10 @@ jobs:
           OANDA_777_API_KEY: ${{ secrets.OANDA_777_API_KEY }}
           OANDA_777_ACCOUNT_ID: "101-004-39173136-018"
         run: |
-          PYTHONPATH="src" python src/port_g_worker.py --once
+          PYTHONPATH="src" python src/port_g_worker.py --once --label 777 --account-id 101-004-39173136-018 --state-file src/results/port_g_777_state.json --risk 0.005 --basket-lock-r 0.0
+
+      - name: Run Port G 888 Basket-Lock task
+        env:
+          OANDA_888_API_KEY: ${{ secrets.OANDA_888_API_KEY }}
+        run: |
+          PYTHONPATH="src" python src/port_g_worker.py --once --label 888 --account-id 101-004-39173136-019 --state-file src/results/port_g_888_state.json --risk 0.005 --basket-lock-r 6.0
