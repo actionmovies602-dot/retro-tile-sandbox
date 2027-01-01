@@ -488,12 +488,14 @@ def run_cycle(client: OandaClient, dry_run: bool = False):
     if BASKET_LOCK_R > 0.0 and surviving_open and open_r_sum >= BASKET_LOCK_R:
         print(f"    -> [{LABEL}] BASKET_LOCK (+{BASKET_LOCK_R:.1f}R) TRIGGERED! OpenR={open_r_sum:+.2f}R across {len(surviving_open)} trades -> closing all", flush=True)
         if not dry_run:
+            closed_ids = set()
             for tr in surviving_open:
                 try:
                     client.close_trade(ACCOUNT_ID, tr["id"])
+                    closed_ids.add(tr["id"])
                 except Exception as e:
                     print(f"    [WARN] Basket close failed ({tr['id']}): {e}", flush=True)
-            state["trades"] = {}
+            state["trades"] = {tid: m for tid, m in state["trades"].items() if tid not in closed_ids}
             save_state(state)
         return
     open_tr = surviving_open
