@@ -216,9 +216,9 @@ def eval_all_signals(client: OandaClient) -> list:
             r, p = dx5.iloc[k_off], dx5.iloc[k_off - 1]
             hr = float(r["ny_hr"])
             if 7.0 <= hr <= 11.5 and r["er72"] >= 0.22:
-                if r["d1_d"] == 1 and r["Close"] > r["dh288"] and p["Close"] <= p["dh288"]:
+                if r["d1_d"] == 1 and r["Close"] > r["dh288"] and p["Close"] <= r["dh288"]:
                     sigs.append(("XAU_5M_Comex", 1, float(r["atr14"]), str(dx5.index[k_off]), 5))
-                elif r["d1_d"] == -1 and r["Close"] < r["dl288"] and p["Close"] >= p["dl288"]:
+                elif r["d1_d"] == -1 and r["Close"] < r["dl288"] and p["Close"] >= r["dl288"]:
                     sigs.append(("XAU_5M_Comex", -1, float(r["atr14"]), str(dx5.index[k_off]), 5))
 
     # --- 2. XAU M15 (XAU_15M_Lon) ---
@@ -232,9 +232,9 @@ def eval_all_signals(client: OandaClient) -> list:
         r, p = dx15.iloc[-1], dx15.iloc[-2]
         hr = float(r["ny_hr"])
         if 2.0 <= hr <= 5.0 and r["er24"] >= 0.22:
-            if r["d1_d"] == 1 and r["Close"] > r["dh96"] and p["Close"] <= p["dh96"]:
+            if r["d1_d"] == 1 and r["Close"] > r["dh96"] and p["Close"] <= r["dh96"]:
                 sigs.append(("XAU_15M_Lon", 1, float(r["atr14"]), str(dx15.index[-1]), 15))
-            elif r["d1_d"] == -1 and r["Close"] < r["dl96"] and p["Close"] >= p["dl96"]:
+            elif r["d1_d"] == -1 and r["Close"] < r["dl96"] and p["Close"] >= r["dl96"]:
                 sigs.append(("XAU_15M_Lon", -1, float(r["atr14"]), str(dx15.index[-1]), 15))
 
     # --- 3. XAU M30 (XAU_30M_Pre & XAU_30M_D72) ---
@@ -256,9 +256,9 @@ def eval_all_signals(client: OandaClient) -> list:
             elif r["h4_d"] == -1 and r["Close"] < r["dl12"]:
                 sigs.append(("XAU_30M_Pre", -1, atr30, ts30, 30))
         if not (16.75 <= hr <= 17.25):
-            if r["d1_d"] == 1 and r["Close"] > r["dh72"] and p["Close"] <= p["dh72"]:
+            if r["d1_d"] == 1 and r["Close"] > r["dh72"] and p["Close"] <= r["dh72"]:
                 sigs.append(("XAU_30M_D72", 1, atr30, ts30, 30))
-            elif r["d1_d"] == -1 and r["Close"] < r["dl72"] and p["Close"] >= p["dl72"]:
+            elif r["d1_d"] == -1 and r["Close"] < r["dl72"] and p["Close"] >= r["dl72"]:
                 sigs.append(("XAU_30M_D72", -1, atr30, ts30, 30))
 
     # --- 4. XAU H1 (XAU_1H_Sweep, XAU_1H_PDH, XAU_1H_VWAP) ---
@@ -288,9 +288,9 @@ def eval_all_signals(client: OandaClient) -> list:
             elif r["h4_d"] == -1 and r["High"] > r["dh24"] and r["Close"] < r["dh24"] and r["Close"] < r["Open"]:
                 sigs.append(("XAU_1H_Sweep", -1, atr1, ts1, 60))
         if 7.0 <= hr <= 12.0:
-            if r["d1_d"] == 1 and r["Close"] > r["pdh"] and p["Close"] <= p["pdh"]:
+            if r["d1_d"] == 1 and r["Close"] > r["pdh"] and p["Close"] <= r["pdh"]:
                 sigs.append(("XAU_1H_PDH", 1, atr1, ts1, 60))
-            elif r["d1_d"] == -1 and r["Close"] < r["pdl"] and p["Close"] >= p["pdl"]:
+            elif r["d1_d"] == -1 and r["Close"] < r["pdl"] and p["Close"] >= r["pdl"]:
                 sigs.append(("XAU_1H_PDH", -1, atr1, ts1, 60))
             if r["d1_d"] == 1 and r["Close"] > r["vwap"] and p["rsi3"] < 20 and r["Close"] > r["Open"]:
                 sigs.append(("XAU_1H_VWAP", 1, atr1, ts1, 60))
@@ -310,9 +310,9 @@ def eval_all_signals(client: OandaClient) -> list:
             r, p = dn5.iloc[k_off], dn5.iloc[k_off - 1]
             hr = float(r["ny_hr"])
             if 9.5 <= hr <= 15.75 and r["er48"] >= 0.18:
-                if r["m30_f"] == 1 and r["Close"] > r["dh96"] and p["Close"] <= p["dh96"]:
+                if r["m30_f"] == 1 and r["Close"] > r["dh96"] and p["Close"] <= r["dh96"]:
                     sigs.append(("NAS_5M_ED8_M30F", 1, float(r["atr14"]), str(dn5.index[k_off]), 5))
-                elif r["m30_f"] == -1 and r["Close"] < r["dl96"] and p["Close"] >= p["dl96"]:
+                elif r["m30_f"] == -1 and r["Close"] < r["dl96"] and p["Close"] >= r["dl96"]:
                     sigs.append(("NAS_5M_ED8_M30F", -1, float(r["atr14"]), str(dn5.index[k_off]), 5))
 
     # --- 6. NAS100 M15 (NAS_15M_ED4_TP15 & NAS_15M_ED4_H1F) ---
@@ -328,14 +328,14 @@ def eval_all_signals(client: OandaClient) -> list:
         hr = float(r["ny_hr"]); ts15 = str(dn15.index[-1]); atr15 = float(r["atr14"])
         if 9.5 <= hr <= 15.75:
             if r["er48"] >= 0.18:
-                if r["h4_d"] == 1 and r["Close"] > r["dh16"] and p["Close"] <= p["dh16"]:
+                if r["h4_d"] == 1 and r["Close"] > r["dh16"] and p["Close"] <= r["dh16"]:
                     sigs.append(("NAS_15M_ED4_TP15", 1, atr15, ts15, 15))
-                elif r["h4_d"] == -1 and r["Close"] < r["dl16"] and p["Close"] >= p["dl16"]:
+                elif r["h4_d"] == -1 and r["Close"] < r["dl16"] and p["Close"] >= r["dl16"]:
                     sigs.append(("NAS_15M_ED4_TP15", -1, atr15, ts15, 15))
             if r["er48"] >= 0.20:
-                if r["h1_f"] == 1 and r["Close"] > r["dh16"] and p["Close"] <= p["dh16"]:
+                if r["h1_f"] == 1 and r["Close"] > r["dh16"] and p["Close"] <= r["dh16"]:
                     sigs.append(("NAS_15M_ED4_H1F", 1, atr15, ts15, 15))
-                elif r["h1_f"] == -1 and r["Close"] < r["dl16"] and p["Close"] >= p["dl16"]:
+                elif r["h1_f"] == -1 and r["Close"] < r["dl16"] and p["Close"] >= r["dl16"]:
                     sigs.append(("NAS_15M_ED4_H1F", -1, atr15, ts15, 15))
 
     # --- 7. SPX500 M15 (SPX_15M_D24) ---
@@ -347,9 +347,9 @@ def eval_all_signals(client: OandaClient) -> list:
     if len(ds15) >= 3:
         r, p = ds15.iloc[-1], ds15.iloc[-2]
         if 9.5 <= float(r["ny_hr"]) <= 11.75:
-            if r["d1_d"] == 1 and r["Close"] > r["dh96"] and p["Close"] <= p["dh96"]:
+            if r["d1_d"] == 1 and r["Close"] > r["dh96"] and p["Close"] <= r["dh96"]:
                 sigs.append(("SPX_15M_D24", 1, float(r["atr14"]), str(ds15.index[-1]), 15))
-            elif r["d1_d"] == -1 and r["Close"] < r["dl96"] and p["Close"] >= p["dl96"]:
+            elif r["d1_d"] == -1 and r["Close"] < r["dl96"] and p["Close"] >= r["dl96"]:
                 sigs.append(("SPX_15M_D24", -1, float(r["atr14"]), str(ds15.index[-1]), 15))
 
     # --- 8. XAG H1 (XAG_1H_ED24) ---
@@ -363,9 +363,9 @@ def eval_all_signals(client: OandaClient) -> list:
         r, p = dxag.iloc[-1], dxag.iloc[-2]
         hr = float(r["ny_hr"])
         if any(abs(hr - tgt) < 0.05 for tgt in (23.0, 1.0, 7.0)) and r["er12"] >= 0.22:
-            if r["h4_d"] == 1 and r["Close"] > r["dh24"] and p["Close"] <= p["dh24"]:
+            if r["h4_d"] == 1 and r["Close"] > r["dh24"] and p["Close"] <= r["dh24"]:
                 sigs.append(("XAG_1H_ED24", 1, float(r["atr14"]), str(dxag.index[-1]), 60))
-            elif r["h4_d"] == -1 and r["Close"] < r["dl24"] and p["Close"] >= p["dl24"]:
+            elif r["h4_d"] == -1 and r["Close"] < r["dl24"] and p["Close"] >= r["dl24"]:
                 sigs.append(("XAG_1H_ED24", -1, float(r["atr14"]), str(dxag.index[-1]), 60))
 
     return sigs
