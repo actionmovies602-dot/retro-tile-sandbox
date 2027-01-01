@@ -27,6 +27,8 @@ STATE_FILE = os.path.join(SCRIPT_DIR, "results", "port_g_777_state.json")
 NY_TZ = ZoneInfo("America/New_York")
 
 RISK_PER_TRADE = 0.005
+BASKET_LOCK_R = 0.0
+LABEL = "777"
 CAPS = {"XAU_USD": 6, "NAS100_USD": 8, "SPX500_USD": 4, "XAG_USD": 2}
 
 INST_META = {
@@ -109,7 +111,7 @@ class OandaClient:
                 break
             chunks.append(df_c)
             to_t = df_c.index[0].strftime("%Y-%m-%dT%H:%M:%SZ")
-        out = pd.concat(chunks).sort_index()
+        out = pd.concat(chunks).sort_index() if chunks else pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
         return out[~out.index.duplicated(keep="first")]
 
     def place_order(self, aid: str, inst: str, units: float, sl_px: float, tp_px: float | None, tag: str) -> dict:
@@ -397,9 +399,11 @@ def run_cycle(client: OandaClient, dry_run: bool = False):
     open_tr = client.get_open_trades(ACCOUNT_ID)
     bal = float(summary["balance"])
     ccy = summary["currency"]
-    print(f"  Account 777 (PORT_G_TURBO_100PM) | Bal={ccy} {bal:,.2f} | NAV={float(summary['NAV']):,.2f} | Open={len(open_tr)}", flush=True)
+    print(f"  Account {LABEL} (PORT_G_TURBO_100PM, Lock={BASKET_LOCK_R:.1f}R) | Bal={ccy} {bal:,.2f} | NAV={float(summary['NAV']):,.2f} | Open={len(open_tr)}", flush=True)
 
     # 1. Manage Open Trades (EOD Flat, MaxHold, Trailing @ +1.5R, BE @ +1.0R)
+    open_r_sum = 0.0
+    surviving_open = []
     for tr in open_tr:
         tid = tr["id"]
         inst = tr["instrument"]
@@ -411,6 +415,8 @@ def run_cycle(client: OandaClient, dry_run: bool = False):
         meta = state["trades"].get(tid)
         if not meta:
             sl_d = abs(entry - cur_sl)
+            if sl_d < 0.0003 * entry:
+                sl_d = 0.005 * entry
             tr_m = spec["trail_m"] if spec else 0.0
             sl_m = spec["sl_m"] if (spec and spec["sl_m"] > 0) else 1.0
             meta = {
@@ -435,25 +441,28 @@ def run_cycle(client: OandaClient, dry_run: bool = False):
             meta["best_px"] = px
         best_move = (meta["best_px"] - entry) if side == 1 else (entry - meta["best_px"])
 
+        closed_now = False
         if meta["flat_ny"] is not None and ny_hr >= meta["flat_ny"] and ny_hr < 17.25:
-            print(f"    -> [777] EOD Flat ({meta['flat_ny']:.2f} ET) closing {tag} ({tid})", flush=True)
+            print(f"    -> [{LABEL}] EOD Flat ({meta['flat_ny']:.2f} ET) closing {tag} ({tid})", flush=True)
             if not dry_run:
                 try:
                     client.close_trade(ACCOUNT_ID, tid)
+                    closed_now = True
                 except Exception as e:
                     print(f"    [WARN] close_trade EOD failed ({tag}): {e}", flush=True)
         elif age_h >= meta["max_h"]:
-            print(f"    -> [777] MaxHold ({meta['max_h']}h) closing {tag} ({tid})", flush=True)
+            print(f"    -> [{LABEL}] MaxHold ({meta['max_h']}h) closing {tag} ({tid})", flush=True)
             if not dry_run:
                 try:
                     client.close_trade(ACCOUNT_ID, tid)
+                    closed_now = True
                 except Exception as e:
                     print(f"    [WARN] close_trade MaxHold failed ({tag}): {e}", flush=True)
         elif meta.get("trail_dist", 0.0) > 0.0 and best_move >= 1.5 * sl_d:
             nsl = meta["best_px"] - side * meta["trail_dist"]
             if (side == 1 and nsl > cur_sl) or (side == -1 and nsl < cur_sl):
                 prec = INST_META[inst]["px_prec"]
-                print(f"    -> [777] Trail (+1.5R) {tag} ({tid}): {cur_sl:.{prec}f} -> {nsl:.{prec}f}", flush=True)
+                print(f"    -> [{LABEL}] Trail (+1.5R) {tag} ({tid}): {cur_sl:.{prec}f} -> {nsl:.{prec}f}", flush=True)
                 if not dry_run:
                     try:
                         client.move_sl(ACCOUNT_ID, tid, inst, nsl)
@@ -463,13 +472,31 @@ def run_cycle(client: OandaClient, dry_run: bool = False):
             new_sl = entry + side * 0.05 * sl_d
             if (side == 1 and new_sl > cur_sl) or (side == -1 and new_sl < cur_sl):
                 prec = INST_META[inst]["px_prec"]
-                print(f"    -> [777] BE (+0.05R) {tag} ({tid}): {cur_sl:.{prec}f} -> {new_sl:.{prec}f}", flush=True)
+                print(f"    -> [{LABEL}] BE (+0.05R) {tag} ({tid}): {cur_sl:.{prec}f} -> {new_sl:.{prec}f}", flush=True)
                 if not dry_run:
                     try:
                         client.move_sl(ACCOUNT_ID, tid, inst, new_sl)
                         meta["be_done"] = True
                     except Exception as e:
                         print(f"    [WARN] move_sl BE failed ({tag}): {e}", flush=True)
+
+        if not closed_now:
+            open_r_sum += r_now
+            surviving_open.append(tr)
+
+    # 1b. Portfolio Basket Profit-Lock (closes all open trades when unrealized basket >= BASKET_LOCK_R)
+    if BASKET_LOCK_R > 0.0 and surviving_open and open_r_sum >= BASKET_LOCK_R:
+        print(f"    -> [{LABEL}] BASKET_LOCK (+{BASKET_LOCK_R:.1f}R) TRIGGERED! OpenR={open_r_sum:+.2f}R across {len(surviving_open)} trades -> closing all", flush=True)
+        if not dry_run:
+            for tr in surviving_open:
+                try:
+                    client.close_trade(ACCOUNT_ID, tr["id"])
+                except Exception as e:
+                    print(f"    [WARN] Basket close failed ({tr['id']}): {e}", flush=True)
+            state["trades"] = {}
+            save_state(state)
+        return
+    open_tr = surviving_open
 
     # 2. Evaluate Signals & Place Orders Under Per-Asset Zero-Hedge Caps
     sigs = eval_all_signals(client)
@@ -510,23 +537,26 @@ def run_cycle(client: OandaClient, dry_run: bool = False):
         sl_px = px - side * sl_d
         tp_px = (px + side * spec["tp_r"] * sl_d) if spec["tp_r"] > 0 else None
         tp_str = f"{tp_px:.{meta['px_prec']}f}" if tp_px is not None else "TRAIL"
-        print(f"  SIGNAL [777:{tag}] {inst} {'BUY' if side==1 else 'SELL'} {units_abs} @ ~{px:.{meta['px_prec']}f} | SL={sl_px:.{meta['px_prec']}f} | TP={tp_str}", flush=True)
+        print(f"  SIGNAL [{LABEL}:{tag}] {inst} {'BUY' if side==1 else 'SELL'} {units_abs} @ ~{px:.{meta['px_prec']}f} | SL={sl_px:.{meta['px_prec']}f} | TP={tp_str}", flush=True)
 
         if not dry_run:
             try:
                 res = client.place_order(ACCOUNT_ID, inst, units, sl_px, tp_px, tag)
                 tid = res.get("orderFillTransaction", {}).get("tradeOpened", {}).get("tradeID")
-                if tid:
-                    state["trades"][tid] = {
-                        "sl_dist": sl_d,
-                        "trail_dist": spec["trail_m"] * atr_val if spec["trail_m"] > 0 else 0.0,
-                        "best_px": px,
-                        "max_h": spec["max_h"],
-                        "be": spec["be"],
-                        "be_done": False,
-                        "flat_ny": spec["flat_ny"],
-                    }
-                    open_tr.append({"id": tid, "instrument": inst, "currentUnits": str(units)})
+                if not tid:
+                    rsn = res.get("orderCancelTransaction", {}).get("reason", "NO_FILL")
+                    print(f"  [WARN] Order not filled ({tag}): {rsn}", flush=True)
+                    continue
+                state["trades"][tid] = {
+                    "sl_dist": sl_d,
+                    "trail_dist": spec["trail_m"] * atr_val if spec["trail_m"] > 0 else 0.0,
+                    "best_px": px,
+                    "max_h": spec["max_h"],
+                    "be": spec["be"],
+                    "be_done": False,
+                    "flat_ny": spec["flat_ny"],
+                }
+                open_tr.append({"id": tid, "instrument": inst, "currentUnits": str(units)})
                 state["last_bar"][tag] = bar_ts
             except Exception as e:
                 print(f"  [WARN] place_order failed ({tag}): {e}", flush=True)
@@ -538,14 +568,28 @@ def run_cycle(client: OandaClient, dry_run: bool = False):
 
 
 def main():
+    global ACCOUNT_ID, STATE_FILE, RISK_PER_TRADE, BASKET_LOCK_R, LABEL
     p = argparse.ArgumentParser()
     p.add_argument("--once", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--account-id", default=os.environ.get("OANDA_777_ACCOUNT_ID", ACCOUNT_ID))
+    p.add_argument("--label", default=os.environ.get("PORT_G_LABEL", "777"))
+    p.add_argument("--state-file", default=os.environ.get("PORT_G_STATE_FILE", STATE_FILE))
+    p.add_argument("--risk", type=float, default=float(os.environ.get("PORT_G_RISK", RISK_PER_TRADE)))
+    p.add_argument("--basket-lock-r", type=float, default=float(os.environ.get("PORT_G_BASKET_LOCK_R", 0.0)))
     args = p.parse_args()
 
-    token = os.environ.get("OANDA_777_API_KEY", "").strip() or os.environ.get("OANDA_API_KEY", "").strip()
+    ACCOUNT_ID = args.account_id
+    LABEL = args.label
+    STATE_FILE = args.state_file
+    RISK_PER_TRADE = args.risk
+    BASKET_LOCK_R = args.basket_lock_r
+
+    token = os.environ.get("OANDA_888_API_KEY", "").strip() if LABEL == "888" else ""
     if not token:
-        raise RuntimeError("Set OANDA_777_API_KEY")
+        token = os.environ.get("OANDA_777_API_KEY", "").strip() or os.environ.get("OANDA_API_KEY", "").strip()
+    if not token:
+        raise RuntimeError("Set OANDA API key env var")
     client = OandaClient(token)
     if args.once:
         run_cycle(client, dry_run=args.dry_run)
